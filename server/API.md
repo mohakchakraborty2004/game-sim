@@ -135,7 +135,7 @@ Validation errors (missing/invalid/oversized image, missing API key) return type
    { "type": "error", "code": "CLAUDE_DIRECTOR_FAILED", "error": "...", "model": "claude-sonnet-5-5" }
    ```
 
-> **Host Safety & Injection:** Before loading into `<iframe sandbox="allow-scripts">` (NO `allow-same-origin`), the client runs `prepareSandboxedGameHtml(html, downscaledImage)` from `shared/guardrails.ts` to verify zero external script/src/network URLs, inject the strict CSP meta tag (`default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'`), and inject `window.SNAP_IMAGE` before the game script executes.
+> **Host Safety & Injection:** Before loading into `<iframe sandbox="allow-scripts">` (NO `allow-same-origin`), the client runs `prepareSandboxedGameHtml(html, downscaledImage)` from `shared/guardrails.ts` to verify zero external script/src/network URLs, inject the strict CSP meta tag (`default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-src 'none'`), and inject `window.SNAP_IMAGE` before the game script executes.
 
 ---
 

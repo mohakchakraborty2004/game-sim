@@ -67,6 +67,7 @@ export interface CreateAppOptions {
   serveStatic?: boolean;
   apiSharedSecret?: string;
   rateLimit?: RateLimitConfig | false;
+  buildFallbackTemplate?: typeof buildTemplateGameForConcept;
 }
 
 /**
@@ -522,6 +523,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   const mockApis = options.mockApis ?? isMockApisEnabled(process.env);
   const liveProviders = options.providers ?? createLiveAiProviders(process.env);
+  const buildFallbackTemplate = options.buildFallbackTemplate ?? buildTemplateGameForConcept;
   const sharedSecret = (options.apiSharedSecret ?? process.env.API_SHARED_SECRET ?? '').trim();
 
   const windowMs =
@@ -859,6 +861,9 @@ export function createApp(options: CreateAppOptions = {}) {
       const directorModelId = providers.getVisionModel();
       const builderModelId = providers.getBuilderModel ? providers.getBuilderModel() : directorModelId;
 
+      // Stage 1: Game Director
+      let concept: ReturnType<typeof validateAndSanitizeGameConcept>;
+      let directedModel = directorModelId;
       try {
         writeEvent({
           type: 'status',
@@ -877,7 +882,8 @@ export function createApp(options: CreateAppOptions = {}) {
           filters,
           sceneHint,
         });
-        const concept = validateAndSanitizeGameConcept(directed.raw, filters);
+        concept = validateAndSanitizeGameConcept(directed.raw, filters);
+        directedModel = directed.model;
         const directorLatencyMs = Math.max(1, Math.round(performance.now() - directorStart));
 
         writeEvent({
@@ -887,76 +893,6 @@ export function createApp(options: CreateAppOptions = {}) {
           source: directed.source,
           latencyMs: directorLatencyMs,
         });
-
-        writeEvent({
-          type: 'status',
-          stage: 'builder',
-          message: `Building "${concept.title}" (${concept.genre.replace(/_/g, ' ')})…`,
-          progress: 35,
-        });
-
-        let finalHtml = '';
-        let finalSource: 'claude' | 'template' | 'mock' = mockApis ? 'mock' : 'claude';
-        let fallbackUsed = false;
-        let templateId: ReturnType<typeof buildTemplateGameForConcept>['templateId'] | undefined;
-        let usedBuilderModel = builderModelId;
-
-        try {
-          if (!providers.buildGameHtml) {
-            throw new Error('Game Builder provider is not configured.');
-          }
-          const built = await providers.buildGameHtml({
-            concept,
-            filters,
-            onProgress: ({ chars, estimatedLines }) => {
-              const pct = Math.min(92, 38 + Math.round((chars / 22_000) * 54));
-              writeEvent({
-                type: 'progress',
-                stage: 'builder',
-                chars,
-                estimatedLines,
-                message: `Coding game engine… ~${estimatedLines} lines (${Math.max(1, Math.round(chars / 1024))} KB)`,
-                progress: pct,
-              });
-            },
-          });
-          usedBuilderModel = built.model;
-          finalHtml = assertSafeGameHtml(built.html);
-          finalSource = built.source;
-        } catch (buildErr) {
-          const cleanMsg = extractCleanUpstreamMessage(
-            (buildErr && typeof buildErr === 'object' ? buildErr : {}) as UpstreamErrorMeta,
-          );
-          console.warn(
-            `[POST /api/generate-game] Stage 2 builder failed or returned unsafe HTML; falling back to template (${concept.genre}): ${cleanMsg}`,
-          );
-          const fallback = buildTemplateGameForConcept(concept);
-          finalHtml = assertSafeGameHtml(fallback.html);
-          finalSource = 'template';
-          fallbackUsed = true;
-          templateId = fallback.templateId;
-        }
-
-        writeEvent({
-          type: 'status',
-          stage: 'sanitizing',
-          message: 'Verifying sandbox safety & launching game…',
-          progress: 96,
-        });
-
-        const totalLatencyMs = Math.max(1, Math.round(performance.now() - totalStart));
-        writeEvent({
-          type: 'complete',
-          concept,
-          html: finalHtml,
-          source: finalSource,
-          fallbackUsed,
-          directorModel: directed.model,
-          builderModel: usedBuilderModel,
-          totalLatencyMs,
-          ...(templateId ? { templateId } : {}),
-        });
-        if (!res.writableEnded) res.end();
       } catch (error) {
         const err = (error && typeof error === 'object' ? error : {}) as UpstreamErrorMeta;
         const cleanMsg = extractCleanUpstreamMessage(err);
@@ -979,7 +915,97 @@ export function createApp(options: CreateAppOptions = {}) {
           model: directorModelId,
         });
         if (!res.writableEnded) res.end();
+        return undefined;
       }
+
+      // Stage 2: Game Builder (with guarded template fallback)
+      writeEvent({
+        type: 'status',
+        stage: 'builder',
+        message: `Building "${concept.title}" (${concept.genre.replace(/_/g, ' ')})…`,
+        progress: 35,
+      });
+
+      let finalHtml = '';
+      let finalSource: 'claude' | 'template' | 'mock' = mockApis ? 'mock' : 'claude';
+      let fallbackUsed = false;
+      let templateId: ReturnType<typeof buildTemplateGameForConcept>['templateId'] | undefined;
+      let usedBuilderModel = builderModelId;
+
+      try {
+        if (!providers.buildGameHtml) {
+          throw new Error('Game Builder provider is not configured.');
+        }
+        const built = await providers.buildGameHtml({
+          concept,
+          filters,
+          onProgress: ({ chars, estimatedLines }) => {
+            const pct = Math.min(92, 38 + Math.round((chars / 22_000) * 54));
+            writeEvent({
+              type: 'progress',
+              stage: 'builder',
+              chars,
+              estimatedLines,
+              message: `Coding game engine… ~${estimatedLines} lines (${Math.max(1, Math.round(chars / 1024))} KB)`,
+              progress: pct,
+            });
+          },
+        });
+        usedBuilderModel = built.model;
+        finalHtml = assertSafeGameHtml(built.html);
+        finalSource = built.source;
+      } catch (buildErr) {
+        const cleanMsg = extractCleanUpstreamMessage(
+          (buildErr && typeof buildErr === 'object' ? buildErr : {}) as UpstreamErrorMeta,
+        );
+        console.warn(
+          `[POST /api/generate-game] Stage 2 builder failed or returned unsafe HTML; falling back to template (${concept.genre}): ${cleanMsg}`,
+        );
+        try {
+          const fallback = buildFallbackTemplate(concept);
+          finalHtml = assertSafeGameHtml(fallback.html);
+          finalSource = 'template';
+          fallbackUsed = true;
+          templateId = fallback.templateId;
+        } catch (fallbackErr) {
+          const fallbackMsg = extractCleanUpstreamMessage(
+            (fallbackErr && typeof fallbackErr === 'object' ? fallbackErr : {}) as UpstreamErrorMeta,
+          );
+          console.error(
+            `[POST /api/generate-game] Stage 2 builder AND template fallback failed (model=${usedBuilderModel}): ${fallbackMsg}`,
+          );
+          writeEvent({
+            type: 'error',
+            code: 'CLAUDE_BUILDER_FAILED',
+            error: `Game Builder failed and template fallback could not be validated. ${fallbackMsg.slice(0, 180)}`,
+            model: usedBuilderModel,
+            concept,
+          });
+          if (!res.writableEnded) res.end();
+          return undefined;
+        }
+      }
+
+      writeEvent({
+        type: 'status',
+        stage: 'sanitizing',
+        message: 'Verifying sandbox safety & launching game…',
+        progress: 96,
+      });
+
+      const totalLatencyMs = Math.max(1, Math.round(performance.now() - totalStart));
+      writeEvent({
+        type: 'complete',
+        concept,
+        html: finalHtml,
+        source: finalSource,
+        fallbackUsed,
+        directorModel: directedModel,
+        builderModel: usedBuilderModel,
+        totalLatencyMs,
+        ...(templateId ? { templateId } : {}),
+      });
+      if (!res.writableEnded) res.end();
       return undefined;
     },
   );
@@ -1016,16 +1042,35 @@ export function createApp(options: CreateAppOptions = {}) {
       const concept = validateAndSanitizeGameConcept(body.concept, filters);
       const startedAt = performance.now();
 
+      const sendTemplateFallback = () => {
+        try {
+          const fallback = buildFallbackTemplate(concept);
+          const payload: RepairGameResponse = {
+            html: assertSafeGameHtml(fallback.html),
+            source: 'template',
+            latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            fallbackUsed: true,
+            templateId: fallback.templateId,
+          };
+          return res.json(payload);
+        } catch (fallbackErr) {
+          const fallbackMsg = extractCleanUpstreamMessage(
+            (fallbackErr && typeof fallbackErr === 'object' ? fallbackErr : {}) as UpstreamErrorMeta,
+          );
+          console.error(
+            `[POST /api/repair-game] Template fallback failed (${concept.genre}): ${fallbackMsg}`,
+          );
+          return sendApiError(
+            res,
+            500,
+            'REPAIR_FALLBACK_FAILED',
+            `Game repair and built-in template fallback both failed. ${fallbackMsg.slice(0, 180)}`,
+          );
+        }
+      };
+
       if (body.forceTemplate === true) {
-        const fallback = buildTemplateGameForConcept(concept);
-        const payload: RepairGameResponse = {
-          html: assertSafeGameHtml(fallback.html),
-          source: 'template',
-          latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
-          fallbackUsed: true,
-          templateId: fallback.templateId,
-        };
-        return res.json(payload);
+        return sendTemplateFallback();
       }
 
       try {
@@ -1054,15 +1099,7 @@ export function createApp(options: CreateAppOptions = {}) {
         console.warn(
           `[POST /api/repair-game] Repair pass failed; falling back to template (${concept.genre}): ${cleanMsg}`,
         );
-        const fallback = buildTemplateGameForConcept(concept);
-        const payload: RepairGameResponse = {
-          html: assertSafeGameHtml(fallback.html),
-          source: 'template',
-          latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
-          fallbackUsed: true,
-          templateId: fallback.templateId,
-        };
-        return res.json(payload);
+        return sendTemplateFallback();
       }
     },
   );

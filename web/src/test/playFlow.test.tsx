@@ -571,4 +571,76 @@ describe('End-to-end Snap & Play flow and resource cleanup', () => {
 
     expect(screen.getByTestId('arcade-source-badge')).toHaveTextContent('Built-in Template');
   });
+
+  it('strictly ignores snap:* messages whose event.source is null or not the game iframe contentWindow', async () => {
+    const concept = buildMockGameConcept({ genre: 'lane_racer' }, 'car');
+    const { html } = buildTemplateGameForConcept(concept);
+    const pngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    render(
+      <ArcadePlayStage
+        readyTimeoutMs={8000}
+        onBack={() => {}}
+        onRegenerate={() => {}}
+        session={{
+          imageDataUrl: pngDataUrl,
+          sandboxImageDataUrl: pngDataUrl,
+          filters: { ...DEFAULT_GAME_FILTERS },
+          concept,
+          html,
+          source: 'claude',
+          fallbackUsed: false,
+          directorModel: 'claude-sonnet-5-5',
+          builderModel: 'claude-sonnet-5-5',
+          totalLatencyMs: 250,
+        }}
+      />,
+    );
+
+    const iframe = screen.getByTestId('arcade-game-iframe') as HTMLIFrameElement;
+    const fetchSpy = vi.mocked(globalThis.fetch);
+
+    // Send spurious messages with source=null and source=window (not iframe.contentWindow)
+    await act(async () => {
+      window.dispatchEvent(new window.MessageEvent('message', { data: { type: 'snap:ready' }, source: null }));
+      window.dispatchEvent(
+        new window.MessageEvent('message', {
+          data: { type: 'snap:score', score: 9999, best: 9999 },
+          source: null,
+        }),
+      );
+      window.dispatchEvent(
+        new window.MessageEvent('message', {
+          data: { type: 'snap:error', message: 'Spoofed error from parent window' },
+          source: window,
+        }),
+      );
+    });
+
+    // None of those spurious messages should take effect (still booting, score untouched, no repair triggered)
+    expect(screen.getByText(/booting sandboxed arcade engine/i)).toBeInTheDocument();
+    expect(screen.getByTestId('arcade-score-pill')).toHaveTextContent('0');
+    expect(screen.getByTestId('arcade-score-pill')).toHaveTextContent('BEST 0');
+    const repairCalls = fetchSpy.mock.calls.filter(([u]) => String(u).endsWith('/api/repair-game'));
+    expect(repairCalls.length).toBe(0);
+
+    // Legitimate messages from iframe.contentWindow ARE accepted
+    await act(async () => {
+      window.dispatchEvent(
+        new window.MessageEvent('message', {
+          data: { type: 'snap:ready' },
+          source: iframe.contentWindow,
+        }),
+      );
+      window.dispatchEvent(
+        new window.MessageEvent('message', {
+          data: { type: 'snap:score', score: 315, best: 315 },
+          source: iframe.contentWindow,
+        }),
+      );
+    });
+    expect(screen.queryByText(/booting sandboxed arcade engine/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('arcade-score-pill')).toHaveTextContent('315');
+  });
 });

@@ -1101,5 +1101,73 @@ describe('Express Shared API routes (Claude API)', () => {
       expect(recovered.body.templateId).toBe('dodger');
       consoleWarnSpy.mockRestore();
     });
+
+    it('emits CLAUDE_BUILDER_FAILED (not CLAUDE_DIRECTOR_FAILED) on /api/generate-game and returns 500 REPAIR_FALLBACK_FAILED on /api/repair-game if template fallback also fails', async () => {
+      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const brokenFallbackApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        buildFallbackTemplate: () => ({
+          templateId: 'one_tap_flyer',
+          html: '<html><body><form action="https://evil.test"></form><canvas></canvas><script>1</script></body></html>',
+        }),
+        providers: {
+          isClaudeConfigured: () => true,
+          getVisionModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getBuilderModel: () => 'claude-builder-custom',
+          getMutationModel: () => DEFAULT_CLAUDE_MUTATION_MODEL,
+          analyzeScene: async () => ({ raw: {}, model: DEFAULT_CLAUDE_VISION_MODEL, source: 'claude' }),
+          mutateRules: async () => ({ raw: { ignored: true }, model: DEFAULT_CLAUDE_MUTATION_MODEL, source: 'claude' }),
+          directGameConcept: async () => ({
+            raw: {
+              title: 'Bird Flap',
+              tagline: 'Flap past clouds!',
+              detectedSubjects: ['Bird'],
+              genre: 'one_tap_flyer',
+              cameraView: 'side_scroller',
+              whyThisGame: 'A bird wants to flap.',
+            },
+            model: DEFAULT_CLAUDE_VISION_MODEL,
+            source: 'claude',
+          }),
+          buildGameHtml: async () => {
+            throw new Error('Builder overloaded');
+          },
+          repairGameHtml: async () => {
+            throw new Error('Repair overloaded');
+          },
+        },
+      });
+
+      const genRes = await request(brokenFallbackApp)
+        .post('/api/generate-game')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(200);
+      const events = parseSseEvents(genRes.text);
+      const errorEvt = events.find((e) => e.type === 'error') as {
+        code?: string;
+        model?: string;
+        concept?: { title?: string };
+      };
+      expect(errorEvt).toBeDefined();
+      expect(errorEvt.code).toBe('CLAUDE_BUILDER_FAILED');
+      expect(errorEvt.model).toBe('claude-builder-custom');
+      expect(errorEvt.concept?.title).toBe('Bird Flap');
+
+      const repairRes = await request(brokenFallbackApp)
+        .post('/api/repair-game')
+        .send({
+          html: '<html><body>broken</body></html>',
+          error: 'TypeError: boom',
+          concept: { title: 'Bird Flap', genre: 'one_tap_flyer' },
+        })
+        .expect(500);
+      expect(repairRes.body.code).toBe('REPAIR_FALLBACK_FAILED');
+
+      consoleWarnSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+    });
   });
 });

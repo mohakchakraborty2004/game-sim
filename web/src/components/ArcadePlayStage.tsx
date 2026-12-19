@@ -219,7 +219,7 @@ export function ArcadePlayStage({
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       const iframeWindow = iframeRef.current?.contentWindow;
-      if (iframeWindow && event.source && event.source !== iframeWindow) {
+      if (!iframeWindow || event.source !== iframeWindow) {
         return;
       }
       const data = event.data as Partial<SnapHostMessage> | null;

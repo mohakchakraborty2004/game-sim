@@ -1016,7 +1016,7 @@ export function sanitizeMutationResponse(
 // ============================================================================
 
 export const SANDBOX_CSP_POLICY =
-  "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'";
+  "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-src 'none'";
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const VALID_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
@@ -1746,6 +1746,18 @@ const DISALLOWED_HTML_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   {
     re: /<(?:link|a|area)\b[^>]*\bhref\s*=\s*['"]?\s*(?:https?:|\/\/)/i,
     reason: 'external network href URLs are forbidden',
+  },
+  {
+    re: /<form\b/i,
+    reason: '<form> tags are forbidden',
+  },
+  {
+    re: /<link\b/i,
+    reason: '<link> tags are forbidden',
+  },
+  {
+    re: /<iframe\b/i,
+    reason: 'nested <iframe> tags are forbidden',
   },
   {
     re: /<base\b/i,
