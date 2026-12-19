@@ -24,7 +24,7 @@ This Express TypeScript server (`server/`) is the **shared backend** consumed by
 | `ANTHROPIC_API_KEY` | *(required unless `MOCK_APIS=1`)* | Server-side Anthropic API key |
 | `CLAUDE_VISION_MODEL` | `claude-sonnet-5-5` | Claude model for Stage 1 Game Director (`POST /api/generate-game`) and `POST /api/analyze-scene` |
 | `CLAUDE_BUILDER_MODEL` | *(defaults to `CLAUDE_VISION_MODEL`)* | Claude model for Stage 2 Game Builder (`POST /api/generate-game`) and `POST /api/repair-game` |
-| `CLAUDE_BUILDER_MAX_TOKENS` | `16000` | Max output tokens for Stage 2 HTML game generation & repair (clamped `4000..32000`) |
+| `CLAUDE_BUILDER_MAX_TOKENS` | `32000` | Max output tokens for Stage 2 HTML game generation & repair (clamped `4000..64000`, auto-clamped if a model reports a lower cap) |
 | `CLAUDE_BUILDER_TIMEOUT_MS` | `180000` | Request timeout in ms for Stage 2 builder & repair calls (minimum `30000`) |
 | `CLAUDE_MUTATION_MODEL` | `claude-haiku-5-5` | Claude model for Classic Level `POST /api/mutate-rules` |
 | `PORT` | `8787` | Port to listen on |

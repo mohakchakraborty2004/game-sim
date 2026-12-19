@@ -86,7 +86,9 @@ export interface AiProviders {
 
 export const DEFAULT_CLAUDE_VISION_MODEL = 'claude-sonnet-5-5';
 export const DEFAULT_CLAUDE_MUTATION_MODEL = 'claude-haiku-5-5';
-export const DEFAULT_BUILDER_MAX_TOKENS = 16000;
+export const DEFAULT_BUILDER_MAX_TOKENS = 32000;
+export const MAX_BUILDER_MAX_TOKENS = 64000;
+const MAX_HTML_CONTINUATIONS = 2;
 export const DEFAULT_BUILDER_TIMEOUT_MS = 180_000;
 
 export const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
@@ -412,17 +414,200 @@ async function runStructuredMessage(
   }
 }
 
-function extractTextFromClaudeMessage(message: Anthropic.Message): string {
-  const parts = message.content
+function joinTextBlocks(message: Anthropic.Message): string {
+  return (message.content ?? [])
     .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-    .map((block) => block.text);
-  const combined = parts.join('').trim();
-  if (!combined) {
-    const err = new Error('Claude returned no HTML text content.');
-    (err as Error & { code?: string }).code = 'INVALID_MODEL_OUTPUT';
+    .map((block) => block.text)
+    .join('');
+}
+
+/** Short, log-safe summary of why a Claude response looked the way it did. */
+export function describeClaudeMessage(message: Partial<Anthropic.Message> | null | undefined): string {
+  const blocks = (message?.content ?? []).map((b) => b.type).join(',') || 'none';
+  const outTokens = message?.usage?.output_tokens;
+  return `stop_reason=${message?.stop_reason ?? 'unknown'}, content=[${blocks}]${
+    typeof outTokens === 'number' ? `, output_tokens=${outTokens}` : ''
+  }`;
+}
+
+function builderError(message: string, code: string): Error {
+  const err = new Error(message);
+  (err as Error & { code?: string }).code = code;
+  return err;
+}
+
+type HtmlGenParams = Omit<Anthropic.MessageCreateParamsNonStreaming, 'stream'>;
+
+function extractMaxTokensCapFromError(err: unknown): number | null {
+  const e = err as { status?: number; message?: string } | null;
+  if (!e || e.status !== 400) return null;
+  const msg = String(e.message || '');
+  if (!/max_tokens/i.test(msg)) return null;
+  // Matches Anthropic errors like:
+  // "max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for ..."
+  // or "max_tokens must be <= 16384"
+  const gtMatch = msg.match(/max_tokens[^0-9]*\d+\s*>\s*(\d{4,5})/i);
+  const leMatch = msg.match(/max_tokens[^0-9]*(?:<=|at most|maximum(?:\s+allowed)?(?:\s+is)?)\s*(\d{4,5})/i);
+  const cap = Number(gtMatch?.[1] ?? leMatch?.[1]);
+  if (Number.isFinite(cap) && cap >= 4096 && cap < MAX_BUILDER_MAX_TOKENS) {
+    return cap;
+  }
+  return null;
+}
+
+function isThinkingParamUnsupportedError(err: unknown): boolean {
+  const e = err as { status?: number; message?: string } | null;
+  if (!e || e.status !== 400) return false;
+  return /\bthinking\b/i.test(String(e.message || ''));
+}
+
+/**
+ * Runs one Claude call (streaming when available so large max_tokens never hit the SDK's
+ * 10-minute non-streaming guard) and returns the final message plus any streamed text.
+ * Automatically retries with a clamped max_tokens if the model reports a lower output cap.
+ */
+async function runHtmlCall(
+  client: AnthropicClientLike,
+  params: HtmlGenParams,
+  timeout: number,
+  onDelta?: (delta: string) => void,
+  preferNonStreaming = false,
+): Promise<{ message: Anthropic.Message; streamedText: string; usedStream: boolean; effectiveMaxTokens: number }> {
+  const exec = async (p: HtmlGenParams) => {
+    const streamFn = (client.messages as unknown as { stream?: Anthropic['messages']['stream'] }).stream;
+    if (!preferNonStreaming && typeof streamFn === 'function') {
+      const stream = streamFn.call(client.messages, p, { timeout });
+      let streamedText = '';
+      stream.on('text', (delta: string) => {
+        streamedText += delta;
+        onDelta?.(delta);
+      });
+      const message = await stream.finalMessage();
+      return { message, streamedText, usedStream: true, effectiveMaxTokens: p.max_tokens };
+    }
+    const message = await client.messages.create(p, { timeout });
+    return { message, streamedText: '', usedStream: false, effectiveMaxTokens: p.max_tokens };
+  };
+
+  try {
+    return await exec(params);
+  } catch (err) {
+    const cap = extractMaxTokensCapFromError(err);
+    if (cap !== null && cap < params.max_tokens) {
+      return await exec({ ...params, max_tokens: cap });
+    }
+    if (params.thinking && isThinkingParamUnsupportedError(err)) {
+      const withoutThinking: HtmlGenParams = { ...params };
+      delete withoutThinking.thinking;
+      return await exec(withoutThinking);
+    }
     throw err;
   }
-  return combined;
+}
+
+/**
+ * Generates one complete HTML document from Claude, recovering from the ways a long
+ * Stage 2 / repair response can come back unusable:
+ * - model rejects max_tokens > model cap: automatically clamps max_tokens and retries;
+ * - empty text because the output budget was spent on thinking blocks before any HTML:
+ *   retries once with thinking disabled and doubled max_tokens (capped at MAX_BUILDER_MAX_TOKENS);
+ * - empty text on a streaming call with no max_tokens/refusal: retries once non-streaming
+ *   (in case of a streaming/proxy quirk);
+ * - refusal: fails fast with a clear BUILDER_REFUSED error;
+ * - HTML cut off at max_tokens: asks Claude to continue up to MAX_HTML_CONTINUATIONS times,
+ *   and fails with BUILDER_TRUNCATED rather than shipping a broken document.
+ * Every failure message includes stop_reason / block types / output tokens for the logs.
+ */
+export async function generateHtmlDocument(
+  client: AnthropicClientLike,
+  baseParams: HtmlGenParams,
+  timeout: number,
+  onDelta?: (delta: string) => void,
+): Promise<string> {
+  let params = baseParams;
+  let attempt = await runHtmlCall(client, params, timeout, onDelta);
+  params = { ...params, max_tokens: attempt.effectiveMaxTokens };
+  let text = joinTextBlocks(attempt.message) || attempt.streamedText;
+
+  if (!text.trim()) {
+    const firstDiag = describeClaudeMessage(attempt.message);
+    if (attempt.message.stop_reason === 'refusal') {
+      throw builderError(`Claude refused to generate the game HTML (${firstDiag}).`, 'BUILDER_REFUSED');
+    }
+
+    const hadThinkingBlocks = (attempt.message.content ?? []).some(
+      (b) => b.type === 'thinking' || b.type === 'redacted_thinking',
+    );
+    let retryParams: HtmlGenParams = params;
+    let preferNonStreaming = false;
+
+    if (attempt.message.stop_reason === 'max_tokens') {
+      if (params.max_tokens >= MAX_BUILDER_MAX_TOKENS && !hadThinkingBlocks) {
+        throw builderError(
+          `Claude used the whole output budget before writing any HTML (${firstDiag}). Raise CLAUDE_BUILDER_MAX_TOKENS or use a different CLAUDE_BUILDER_MODEL.`,
+          'EMPTY_BUILDER_OUTPUT',
+        );
+      }
+      retryParams = {
+        ...params,
+        max_tokens: Math.min(MAX_BUILDER_MAX_TOKENS, params.max_tokens * 2),
+        ...(hadThinkingBlocks ? { thinking: { type: 'disabled' } } : {}),
+      };
+    } else if (attempt.usedStream && typeof client.messages.create === 'function') {
+      // Streaming returned zero text without hitting max_tokens or refusal: retry non-streaming
+      preferNonStreaming = true;
+    }
+
+    attempt = await runHtmlCall(client, retryParams, timeout, onDelta, preferNonStreaming);
+    params = { ...retryParams, max_tokens: attempt.effectiveMaxTokens };
+    text = joinTextBlocks(attempt.message) || attempt.streamedText;
+    if (!text.trim()) {
+      throw builderError(
+        `Claude returned no HTML text content (first try: ${firstDiag}; retry: ${describeClaudeMessage(attempt.message)}).`,
+        attempt.message.stop_reason === 'refusal' ? 'BUILDER_REFUSED' : 'EMPTY_BUILDER_OUTPUT',
+      );
+    }
+  }
+
+  let stopReason = attempt.message.stop_reason;
+  let continuations = 0;
+  while (stopReason === 'max_tokens' && !/<\/html\s*>/i.test(text)) {
+    if (continuations >= MAX_HTML_CONTINUATIONS) {
+      throw builderError(
+        `Claude's HTML was cut off at max_tokens=${params.max_tokens} after ${continuations} continuation(s) (${text.length} chars written). Raise CLAUDE_BUILDER_MAX_TOKENS.`,
+        'BUILDER_TRUNCATED',
+      );
+    }
+    continuations += 1;
+    const cont = await runHtmlCall(
+      client,
+      {
+        ...params,
+        messages: [
+          ...params.messages,
+          { role: 'assistant', content: text },
+          {
+            role: 'user',
+            content:
+              'Your previous reply was cut off by the output limit. Continue the HTML document exactly from the last character you wrote. Output only the remaining characters: no repetition, no markdown fences, no commentary.',
+          },
+        ],
+      },
+      timeout,
+      onDelta,
+    );
+    const more = joinTextBlocks(cont.message) || cont.streamedText;
+    if (!more.trim()) {
+      throw builderError(
+        `Claude returned an empty continuation for truncated HTML (${describeClaudeMessage(cont.message)}).`,
+        'BUILDER_TRUNCATED',
+      );
+    }
+    text += more.replace(/^```(?:html)?\s*/i, '');
+    stopReason = cont.message.stop_reason;
+  }
+
+  return text.trim();
 }
 
 export function createLiveAiProviders(
@@ -435,7 +620,10 @@ export function createLiveAiProviders(
   const getBuilderModel = () => env.CLAUDE_BUILDER_MODEL?.trim() || getVisionModel();
   const getMutationModel = () => env.CLAUDE_MUTATION_MODEL?.trim() || DEFAULT_CLAUDE_MUTATION_MODEL;
   const getBuilderMaxTokens = () =>
-    Math.min(32_000, Math.max(4000, Number(env.CLAUDE_BUILDER_MAX_TOKENS) || DEFAULT_BUILDER_MAX_TOKENS));
+    Math.min(
+      MAX_BUILDER_MAX_TOKENS,
+      Math.max(4000, Number(env.CLAUDE_BUILDER_MAX_TOKENS) || DEFAULT_BUILDER_MAX_TOKENS),
+    );
   const getBuilderTimeoutMs = () =>
     Math.max(30_000, Number(env.CLAUDE_BUILDER_TIMEOUT_MS) || DEFAULT_BUILDER_TIMEOUT_MS);
 
@@ -584,25 +772,19 @@ export function createLiveAiProviders(
       const timeout = getBuilderTimeoutMs();
       const { system, userText } = composeBuilderPrompt(concept, filters);
 
-      const params: Anthropic.MessageCreateParamsNonStreaming = {
-        model,
-        max_tokens: maxTokens,
-        system,
-        messages: [
-          {
-            role: 'user',
-            content: userText,
-          },
-        ],
-      };
-
-      const streamFn = (client.messages as unknown as { stream?: Anthropic['messages']['stream'] }).stream;
-      if (typeof streamFn === 'function') {
-        const stream = streamFn.call(client.messages, params, { timeout });
-        let chars = 0;
-        let newlines = 0;
-        let lastEmittedChars = 0;
-        stream.on('text', (delta: string) => {
+      let chars = 0;
+      let newlines = 0;
+      let lastEmittedChars = 0;
+      const html = await generateHtmlDocument(
+        client,
+        {
+          model,
+          max_tokens: maxTokens,
+          system,
+          messages: [{ role: 'user', content: userText }],
+        },
+        timeout,
+        (delta) => {
           chars += delta.length;
           for (let i = 0; i < delta.length; i++) {
             if (delta.charCodeAt(i) === 10) newlines += 1;
@@ -611,20 +793,9 @@ export function createLiveAiProviders(
             lastEmittedChars = chars;
             onProgress({ chars, estimatedLines: newlines + 1 });
           }
-        });
-        const finalMsg = await stream.finalMessage();
-        const html = extractTextFromClaudeMessage(finalMsg);
-        if (onProgress) {
-          onProgress({ chars: html.length, estimatedLines: html.split('\n').length });
-        }
-        return { html, model, source: 'claude' };
-      }
-
-      const message = await client.messages.create(params, { timeout });
-      const html = extractTextFromClaudeMessage(message);
-      if (onProgress) {
-        onProgress({ chars: html.length, estimatedLines: html.split('\n').length });
-      }
+        },
+      );
+      onProgress?.({ chars: html.length, estimatedLines: html.split('\n').length });
       return { html, model, source: 'claude' };
     },
 
@@ -635,22 +806,16 @@ export function createLiveAiProviders(
       const timeout = getBuilderTimeoutMs();
       const { system, userText } = composeRepairPrompt(brokenHtml, error, concept, filters);
 
-      const message = await client.messages.create(
+      const repairedHtml = await generateHtmlDocument(
+        client,
         {
           model,
           max_tokens: maxTokens,
           system,
-          messages: [
-            {
-              role: 'user',
-              content: userText,
-            },
-          ],
+          messages: [{ role: 'user', content: userText }],
         },
-        { timeout },
+        timeout,
       );
-
-      const repairedHtml = extractTextFromClaudeMessage(message);
       return {
         html: repairedHtml,
         model,

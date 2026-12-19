@@ -9,6 +9,7 @@ import {
   DEFAULT_CLAUDE_MUTATION_MODEL,
   DEFAULT_CLAUDE_VISION_MODEL,
   extractStructuredClaudePayload,
+  generateHtmlDocument,
 } from './aiClients';
 import { CLAUDE_MAX_IMAGE_BYTES, CLAUDE_MAX_LONG_EDGE, prepareImageForClaude } from './imageOptimize';
 import { DEFAULT_GAME_RULES } from '../shared/types';
@@ -1168,6 +1169,142 @@ describe('Express Shared API routes (Claude API)', () => {
 
       consoleWarnSpy.mockRestore();
       consoleErrorSpy.mockRestore();
+    });
+
+    it('generateHtmlDocument recovers from empty streaming output, thinking-only max_tokens, lower model max_tokens cap, and truncated HTML', async () => {
+      const validHtml =
+        '<!DOCTYPE html><html><head><title>G</title></head><body><canvas id="c"></canvas><script>parent.postMessage({type:"snap:ready"},"*")</script></body></html>';
+
+      // 1. Streaming returns empty content -> retries non-streaming via messages.create and succeeds
+      const streamEmptyMock = vi.fn(() => ({
+        on: vi.fn(),
+        finalMessage: async () => ({
+          content: [],
+          stop_reason: 'end_turn',
+          usage: { output_tokens: 0 },
+        }),
+      }));
+      const createSuccessMock = vi.fn().mockResolvedValueOnce({
+        content: [{ type: 'text', text: validHtml }],
+        stop_reason: 'end_turn',
+        usage: { output_tokens: 420 },
+      });
+      const recoveredStream = await generateHtmlDocument(
+        { messages: { stream: streamEmptyMock, create: createSuccessMock } } as unknown as Anthropic,
+        {
+          model: DEFAULT_CLAUDE_VISION_MODEL,
+          max_tokens: 16000,
+          system: 'sys',
+          messages: [{ role: 'user', content: 'build' }],
+        },
+        30_000,
+      );
+      expect(recoveredStream).toBe(validHtml);
+      expect(streamEmptyMock).toHaveBeenCalledTimes(1);
+      expect(createSuccessMock).toHaveBeenCalledTimes(1);
+
+      // 2. Thinking-only max_tokens -> retries with thinking disabled and doubled max_tokens
+      const thinkingCreateMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          content: [{ type: 'thinking', thinking: 'long plan...' }],
+          stop_reason: 'max_tokens',
+          usage: { output_tokens: 16000 },
+        })
+        .mockResolvedValueOnce({
+          content: [{ type: 'text', text: validHtml }],
+          stop_reason: 'end_turn',
+          usage: { output_tokens: 1200 },
+        });
+      const recoveredThinking = await generateHtmlDocument(
+        { messages: { create: thinkingCreateMock } } as unknown as Anthropic,
+        {
+          model: DEFAULT_CLAUDE_VISION_MODEL,
+          max_tokens: 16000,
+          system: 'sys',
+          messages: [{ role: 'user', content: 'build' }],
+        },
+        30_000,
+      );
+      expect(recoveredThinking).toBe(validHtml);
+      expect(thinkingCreateMock).toHaveBeenCalledTimes(2);
+      expect(thinkingCreateMock.mock.calls[1][0].max_tokens).toBe(32000);
+      expect(thinkingCreateMock.mock.calls[1][0].thinking).toEqual({ type: 'disabled' });
+
+      // 3. Model rejects max_tokens > 8192 with 400 -> auto-clamps to 8192 and succeeds
+      const clampCreateMock = vi
+        .fn()
+        .mockRejectedValueOnce(
+          Object.assign(
+            new Error('400 invalid_request_error: max_tokens: 32000 > 8192, which is the maximum allowed'),
+            { status: 400 },
+          ),
+        )
+        .mockResolvedValueOnce({
+          content: [{ type: 'text', text: validHtml }],
+          stop_reason: 'end_turn',
+          usage: { output_tokens: 900 },
+        });
+      const clamped = await generateHtmlDocument(
+        { messages: { create: clampCreateMock } } as unknown as Anthropic,
+        {
+          model: 'claude-3-5-sonnet-20241022',
+          max_tokens: 32000,
+          system: 'sys',
+          messages: [{ role: 'user', content: 'build' }],
+        },
+        30_000,
+      );
+      expect(clamped).toBe(validHtml);
+      expect(clampCreateMock.mock.calls[1][0].max_tokens).toBe(8192);
+
+      // 4. Truncated HTML (stop_reason=max_tokens without </html>) -> continues and stitches
+      const part1 = '<!DOCTYPE html><html><head><title>G</title></head><body><canvas id="c"></canvas><script>';
+      const part2 = 'parent.postMessage({type:"snap:ready"},"*")</script></body></html>';
+      const contCreateMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          content: [{ type: 'text', text: part1 }],
+          stop_reason: 'max_tokens',
+          usage: { output_tokens: 16000 },
+        })
+        .mockResolvedValueOnce({
+          content: [{ type: 'text', text: part2 }],
+          stop_reason: 'end_turn',
+          usage: { output_tokens: 200 },
+        });
+      const stitched = await generateHtmlDocument(
+        { messages: { create: contCreateMock } } as unknown as Anthropic,
+        {
+          model: DEFAULT_CLAUDE_VISION_MODEL,
+          max_tokens: 16000,
+          system: 'sys',
+          messages: [{ role: 'user', content: 'build' }],
+        },
+        30_000,
+      );
+      expect(stitched).toBe(part1 + part2);
+      expect(contCreateMock).toHaveBeenCalledTimes(2);
+
+      // 5. Refusal fails fast with BUILDER_REFUSED and stop_reason diagnostics
+      const refusalCreateMock = vi.fn().mockResolvedValueOnce({
+        content: [],
+        stop_reason: 'refusal',
+        usage: { output_tokens: 0 },
+      });
+      await expect(
+        generateHtmlDocument(
+          { messages: { create: refusalCreateMock } } as unknown as Anthropic,
+          {
+            model: DEFAULT_CLAUDE_VISION_MODEL,
+            max_tokens: 16000,
+            system: 'sys',
+            messages: [{ role: 'user', content: 'build' }],
+          },
+          30_000,
+        ),
+      ).rejects.toThrow(/refused.*stop_reason=refusal/i);
+      expect(refusalCreateMock).toHaveBeenCalledTimes(1);
     });
   });
 });
