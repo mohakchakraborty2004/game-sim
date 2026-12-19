@@ -20,6 +20,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -37,9 +38,23 @@ const EXT_TO_MIME = {
   '.gif': 'image/gif',
 };
 
-// Built-in tiny valid 1x1 PNG sample payload so the script works even if test-assets/ is empty
-const BUILTIN_SAMPLE_PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+// Render a real 480x270 illustrated desk scene PNG via sharp so live Claude Vision gets visible objects
+const SAMPLE_DESK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270">
+  <rect width="480" height="270" fill="#1e293b"/>
+  <rect x="0" y="230" width="480" height="40" fill="#6d4628"/>
+  <rect x="20" y="210" width="135" height="20" rx="4" fill="#334155" stroke="#94a3b8" stroke-width="2"/>
+  <rect x="175" y="182" width="45" height="48" rx="6" fill="#f1f5f9"/>
+  <rect x="175" y="196" width="45" height="14" fill="#0ea5e9"/>
+  <rect x="240" y="140" width="96" height="22" rx="3" fill="#2563eb"/>
+  <rect x="265" y="196" width="38" height="34" rx="8" fill="#16a34a"/>
+  <rect x="355" y="96" width="95" height="18" rx="5" fill="#cbd5e1"/>
+  <circle cx="402" cy="64" r="14" fill="#facc15"/>
+</svg>`;
+
+async function buildSampleDeskPngBase64() {
+  const buf = await sharp(Buffer.from(SAMPLE_DESK_SVG)).png().toBuffer();
+  return buf.toString('base64');
+}
 
 const DEFAULT_RULES = {
   gravity: 1650,
@@ -129,19 +144,20 @@ async function postJson(endpoint, body) {
   return json;
 }
 
-function collectTestImages() {
+async function collectTestImages() {
+  const sampleBase64 = await buildSampleDeskPngBase64();
   const items = [
     {
-      name: 'built-in sample scene (dataURL)',
-      sceneHint: 'Messy desk sample scene with keyboard, coffee mug, books, cactus, and desk lamp',
-      image: `data:image/png;base64,${BUILTIN_SAMPLE_PNG_BASE64}`,
+      name: 'built-in sample desk scene (dataURL)',
+      sceneHint: 'Desk scene with keyboard, coffee mug, stacked books, cactus, lamp shelf, and golden trophy',
+      image: `data:image/png;base64,${sampleBase64}`,
     },
     {
-      name: 'built-in sample doodle ({ mediaType, base64 })',
-      sceneHint: 'Hand-drawn doodle platformer level',
+      name: 'built-in sample desk scene ({ mediaType, base64 })',
+      sceneHint: 'Desk scene in structured base64 object format',
       image: {
         mediaType: 'image/png',
-        base64: BUILTIN_SAMPLE_PNG_BASE64,
+        base64: sampleBase64,
       },
     },
   ];
@@ -188,7 +204,7 @@ async function main() {
     console.log('1) GET /api/health ->', JSON.stringify(health));
 
     // 2. POST /api/analyze-scene for built-in samples + any files in test-assets/
-    const testImages = collectTestImages();
+    const testImages = await collectTestImages();
     console.log(`\n2) POST /api/analyze-scene (${testImages.length} image(s)):`);
 
     let lastBlueprint = null;
