@@ -5,7 +5,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors, { type CorsOptions } from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import {
-  DEFAULT_GAME_RULES,
   GAME_ROLES,
   type ApiErrorResponse,
   type CompactObjectSummary,
@@ -13,7 +12,11 @@ import {
   type GameRules,
   type HealthResponse,
 } from '../shared/types.js';
-import { enforceLevelGuardrails, sanitizeMutationResponse } from '../shared/guardrails.js';
+import {
+  enforceLevelGuardrails,
+  sanitizeGameRules,
+  sanitizeMutationResponse,
+} from '../shared/guardrails.js';
 import {
   createLiveAiProviders,
   type AiProviders,
@@ -274,22 +277,9 @@ function validateCompactObjects(raw: unknown): CompactObjectSummary[] | null {
   return result;
 }
 
-function mergeGameRulesForValidation(raw: unknown): GameRules | null {
+export function mergeGameRulesForValidation(raw: unknown): GameRules | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  return {
-    gravity: typeof r.gravity === 'number' ? r.gravity : DEFAULT_GAME_RULES.gravity,
-    jumpForce: typeof r.jumpForce === 'number' ? r.jumpForce : DEFAULT_GAME_RULES.jumpForce,
-    moveSpeed: typeof r.moveSpeed === 'number' ? r.moveSpeed : DEFAULT_GAME_RULES.moveSpeed,
-    friction: typeof r.friction === 'number' ? r.friction : DEFAULT_GAME_RULES.friction,
-    bounciness: typeof r.bounciness === 'number' ? r.bounciness : DEFAULT_GAME_RULES.bounciness,
-    maxJumps: typeof r.maxJumps === 'number' ? r.maxJumps : DEFAULT_GAME_RULES.maxJumps,
-    playerScale: typeof r.playerScale === 'number' ? r.playerScale : DEFAULT_GAME_RULES.playerScale,
-    timeScale: typeof r.timeScale === 'number' ? r.timeScale : DEFAULT_GAME_RULES.timeScale,
-    floorIsLava: typeof r.floorIsLava === 'boolean' ? r.floorIsLava : DEFAULT_GAME_RULES.floorIsLava,
-    lowGravityFloat:
-      typeof r.lowGravityFloat === 'boolean' ? r.lowGravityFloat : DEFAULT_GAME_RULES.lowGravityFloat,
-  };
+  return sanitizeGameRules(raw);
 }
 
 function constantTimeSecretMatch(provided: string, expected: string): boolean {

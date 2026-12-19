@@ -3,8 +3,10 @@ import {
   boxesOverlap,
   enforceLevelGuardrails,
   extractJsonFromText,
+  sanitizeGameRules,
   sanitizeMutationResponse,
 } from './guardrails';
+import { DEFAULT_GAME_RULES } from './types';
 
 describe('extractJsonFromText', () => {
   it('strips markdown fences and parses valid JSON', () => {
@@ -114,5 +116,42 @@ describe('sanitizeMutationResponse', () => {
     );
     expect(res.rulesPatch?.gravity).toBe(110);
     expect(res.rulesPatch?.lowGravityFloat).toBe(true);
+  });
+
+  it('safely degrades malformed or non-object LLM payloads into ignored: true', () => {
+    for (const malformed of [null, undefined, 'string', 42, [], { unexpected: 'shape' }, { rulesPatch: { gravity: NaN } }]) {
+      const res = sanitizeMutationResponse(malformed, 80, 'claude-haiku-5-5');
+      expect(res.ignored).toBe(true);
+    }
+  });
+});
+
+describe('sanitizeGameRules', () => {
+  it('replaces NaN and Infinity with defaults and clamps out-of-range numbers', () => {
+    const cleaned = sanitizeGameRules({
+      gravity: Number.NaN,
+      jumpForce: Number.POSITIVE_INFINITY,
+      moveSpeed: Number.NEGATIVE_INFINITY,
+      friction: 50,
+      bounciness: -10,
+      maxJumps: 999,
+      playerScale: 0.01,
+      timeScale: 99,
+      floorIsLava: 'yes',
+      lowGravityFloat: true,
+    });
+
+    expect(cleaned).toEqual({
+      gravity: DEFAULT_GAME_RULES.gravity,
+      jumpForce: DEFAULT_GAME_RULES.jumpForce,
+      moveSpeed: DEFAULT_GAME_RULES.moveSpeed,
+      friction: 0.99,
+      bounciness: 1.0,
+      maxJumps: 8,
+      playerScale: 0.45,
+      timeScale: 2.2,
+      floorIsLava: DEFAULT_GAME_RULES.floorIsLava,
+      lowGravityFloat: true,
+    });
   });
 });

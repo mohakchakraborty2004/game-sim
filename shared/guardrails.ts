@@ -456,6 +456,51 @@ function round3(n: number): number {
 }
 
 /**
+ * Sanitizes a full GameRules object from untrusted clients:
+ * rejects NaN/Infinity by falling back to defaults and clamps every numeric field to safe playable ranges.
+ */
+export function sanitizeGameRules(raw: unknown): GameRules {
+  const r = (raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw
+    : {}) as Record<string, unknown>;
+
+  const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
+  return {
+    gravity: finite(r.gravity)
+      ? Math.round(clamp(r.gravity, 80, 3400))
+      : DEFAULT_GAME_RULES.gravity,
+    jumpForce: finite(r.jumpForce)
+      ? Math.round(clamp(r.jumpForce, 280, 1250))
+      : DEFAULT_GAME_RULES.jumpForce,
+    moveSpeed: finite(r.moveSpeed)
+      ? Math.round(clamp(r.moveSpeed, 120, 820))
+      : DEFAULT_GAME_RULES.moveSpeed,
+    friction: finite(r.friction)
+      ? round3(clamp(r.friction, 0.45, 0.99))
+      : DEFAULT_GAME_RULES.friction,
+    bounciness: finite(r.bounciness)
+      ? round3(clamp(r.bounciness, 1.0, 3.2))
+      : DEFAULT_GAME_RULES.bounciness,
+    maxJumps: finite(r.maxJumps)
+      ? Math.round(clamp(r.maxJumps, 1, 8))
+      : DEFAULT_GAME_RULES.maxJumps,
+    playerScale: finite(r.playerScale)
+      ? round3(clamp(r.playerScale, 0.45, 2.2))
+      : DEFAULT_GAME_RULES.playerScale,
+    timeScale: finite(r.timeScale)
+      ? round3(clamp(r.timeScale, 0.25, 2.2))
+      : DEFAULT_GAME_RULES.timeScale,
+    floorIsLava:
+      typeof r.floorIsLava === 'boolean' ? r.floorIsLava : DEFAULT_GAME_RULES.floorIsLava,
+    lowGravityFloat:
+      typeof r.lowGravityFloat === 'boolean'
+        ? r.lowGravityFloat
+        : DEFAULT_GAME_RULES.lowGravityFloat,
+  };
+}
+
+/**
  * Clamps and validates a Claude rulesPatch so physics stay fun and stable.
  */
 export function sanitizeRulesPatch(raw: unknown): Partial<GameRules> | undefined {
