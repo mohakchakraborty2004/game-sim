@@ -15,7 +15,7 @@ This Express TypeScript server (`server/`) is the **shared backend** consumed by
   - Any RFC 1918 LAN IPv4 origin (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `169.254.x.x`) and `.local`/`.lan` hostnames
   - Mobile schemes (`exp://`, `capacitor://`, `ionic://`)
   - Native HTTP clients without an `Origin` header
-- **JSON payload limit:** `16mb` (supports up to ~10MB binary base64 images)
+- **JSON payload limit:** `10mb` (enforces Anthropic's **5MB decoded binary** per-image cap, ~6.99M base64 chars)
 
 ## Environment Variables
 

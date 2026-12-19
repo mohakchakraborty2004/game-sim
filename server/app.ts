@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors, { type CorsOptions } from 'cors';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import {
   DEFAULT_GAME_RULES,
   GAME_ROLES,
@@ -30,7 +30,8 @@ const SUPPORTED_MEDIA_TYPES = new Set([
   'image/gif',
 ]);
 const BASE64_BODY_RE = /^[A-Za-z0-9+/=\s]+$/;
-const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10MB binary image
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // Anthropic per-image decoded limit (5MB)
+const MAX_BASE64_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4; // ~6.99M base64 chars
 
 export interface RateLimitConfig {
   windowMs?: number;
@@ -96,6 +97,41 @@ export function isAllowedCorsOrigin(origin: string | undefined): boolean {
 export function isMockApisEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = (env.MOCK_APIS ?? env.MOCK_AI ?? '').trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+function estimateDecodedBase64Bytes(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
+function sendUpstreamError(
+  res: Response,
+  routeLabel: string,
+  code: string,
+  genericMessage: string,
+  error: unknown,
+) {
+  const err = error as Error & { status?: number; code?: string };
+  if (err?.code === 'MISSING_ANTHROPIC_KEY') {
+    return sendApiError(
+      res,
+      503,
+      'MISSING_ANTHROPIC_KEY',
+      'Server is missing ANTHROPIC_API_KEY configuration.',
+    );
+  }
+
+  console.error(`[${routeLabel}] Upstream Claude API error:`, {
+    name: err?.name,
+    status: err?.status,
+    code: err?.code,
+    message: err?.message,
+  });
+
+  const upstreamStatus = typeof err?.status === 'number' ? err.status : 0;
+  const httpStatus =
+    upstreamStatus === 429 || upstreamStatus === 503 || upstreamStatus === 529 ? 503 : 502;
+  return sendApiError(res, httpStatus, code, genericMessage);
 }
 
 function sendApiError(res: Response, status: number, code: string, error: string, details?: string) {
@@ -204,12 +240,12 @@ function parseAnalyzeImageInput(body: Record<string, unknown>): ParseImageResult
       error: 'Image payload is too small or empty.',
     };
   }
-  if (imageBase64.length > MAX_BASE64_LENGTH) {
+  if (imageBase64.length > MAX_BASE64_LENGTH || estimateDecodedBase64Bytes(imageBase64) > MAX_IMAGE_BYTES) {
     return {
       ok: false,
       status: 413,
       code: 'IMAGE_TOO_LARGE',
-      error: 'Image exceeds maximum allowed size (10MB).',
+      error: "Image exceeds Anthropic's 5MB per-image size limit.",
     };
   }
 
@@ -364,7 +400,7 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   app.use(cors(corsOptions));
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const configured = mockApis || providers.isClaudeConfigured();
@@ -409,14 +445,12 @@ export function createApp(options: CreateAppOptions = {}) {
       const blueprint = enforceLevelGuardrails(raw, latencyMs, source, model);
       return res.json(blueprint);
     } catch (error) {
-      const err = error as Error & { status?: number; code?: string };
-      const status = typeof err.status === 'number' ? err.status : 502;
-      const code = err.code || 'CLAUDE_VISION_FAILED';
-      return sendApiError(
+      return sendUpstreamError(
         res,
-        status,
-        code,
-        err.message || 'Failed to analyze scene with Claude Vision.',
+        'POST /api/analyze-scene',
+        'CLAUDE_VISION_FAILED',
+        'Scene analysis service is temporarily unavailable. Please try again.',
+        error,
       );
     }
   });
@@ -476,14 +510,12 @@ export function createApp(options: CreateAppOptions = {}) {
       const sanitized = sanitizeMutationResponse(raw, latencyMs, model, source);
       return res.json(sanitized);
     } catch (error) {
-      const err = error as Error & { status?: number; code?: string };
-      const status = typeof err.status === 'number' ? err.status : 502;
-      const code = err.code || 'CLAUDE_MUTATION_FAILED';
-      return sendApiError(
+      return sendUpstreamError(
         res,
-        status,
-        code,
-        err.message || 'Failed to mutate rules with Claude.',
+        'POST /api/mutate-rules',
+        'CLAUDE_MUTATION_FAILED',
+        'Rule mutation service is temporarily unavailable. Please try again.',
+        error,
       );
     }
   });
