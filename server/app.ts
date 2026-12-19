@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors, { type CorsOptions } from 'cors';
+import rateLimit from 'express-rate-limit';
 import {
   DEFAULT_GAME_RULES,
   GAME_ROLES,
@@ -30,10 +32,18 @@ const SUPPORTED_MEDIA_TYPES = new Set([
 const BASE64_BODY_RE = /^[A-Za-z0-9+/=\s]+$/;
 const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10MB binary image
 
+export interface RateLimitConfig {
+  windowMs?: number;
+  analyzeMax?: number;
+  mutateMax?: number;
+}
+
 export interface CreateAppOptions {
   providers?: AiProviders;
   mockApis?: boolean;
   serveStatic?: boolean;
+  apiSharedSecret?: string;
+  rateLimit?: RateLimitConfig | false;
 }
 
 /**
@@ -246,10 +256,78 @@ function mergeGameRulesForValidation(raw: unknown): GameRules | null {
   };
 }
 
+function constantTimeSecretMatch(provided: string, expected: string): boolean {
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    // Still run timingSafeEqual on equal-length dummy buffers to avoid length-timing hints
+    crypto.timingSafeEqual(expectedBuf, expectedBuf);
+    return false;
+  }
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function createSharedSecretMiddleware(secret: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const headerSecret = req.header('x-api-secret')?.trim() || '';
+    const authHeader = req.header('authorization')?.trim() || '';
+    const bearerSecret = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const candidate = headerSecret || bearerSecret;
+
+    if (!candidate || !constantTimeSecretMatch(candidate, secret)) {
+      return sendApiError(
+        res,
+        401,
+        'UNAUTHORIZED',
+        'Valid X-API-Secret or Authorization: Bearer token is required.',
+      );
+    }
+    return next();
+  };
+}
+
+function createEndpointRateLimiter(max: number, windowMs: number) {
+  return rateLimit({
+    windowMs,
+    limit: max,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      sendApiError(
+        res,
+        429,
+        'RATE_LIMITED',
+        'Too many requests. Please wait a moment before trying again.',
+      );
+    },
+  });
+}
+
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   const mockApis = options.mockApis ?? isMockApisEnabled(process.env);
   const liveProviders = options.providers ?? createLiveAiProviders(process.env);
+  const sharedSecret = (options.apiSharedSecret ?? process.env.API_SHARED_SECRET ?? '').trim();
+
+  const windowMs =
+    options.rateLimit && options.rateLimit.windowMs ? options.rateLimit.windowMs : 60_000;
+  const analyzeMax =
+    (options.rateLimit && options.rateLimit.analyzeMax) ||
+    Math.max(1, Number(process.env.RATE_LIMIT_ANALYZE_PER_MIN) || 20);
+  const mutateMax =
+    (options.rateLimit && options.rateLimit.mutateMax) ||
+    Math.max(1, Number(process.env.RATE_LIMIT_MUTATE_PER_MIN) || 90);
+
+  const analyzeGuard = [
+    ...(sharedSecret ? [createSharedSecretMiddleware(sharedSecret)] : []),
+    ...(options.rateLimit === false ? [] : [createEndpointRateLimiter(analyzeMax, windowMs)]),
+  ];
+  const mutateGuard = [
+    ...(sharedSecret ? [createSharedSecretMiddleware(sharedSecret)] : []),
+    ...(options.rateLimit === false ? [] : [createEndpointRateLimiter(mutateMax, windowMs)]),
+  ];
 
   const providers: AiProviders = mockApis
     ? {
@@ -282,7 +360,7 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     },
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Secret'],
   };
 
   app.use(cors(corsOptions));
@@ -306,7 +384,7 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(payload);
   });
 
-  app.post('/api/analyze-scene', async (req: Request, res: Response) => {
+  app.post('/api/analyze-scene', ...analyzeGuard, async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
@@ -343,7 +421,7 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/mutate-rules', async (req: Request, res: Response) => {
+  app.post('/api/mutate-rules', ...mutateGuard, async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');

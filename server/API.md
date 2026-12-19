@@ -25,6 +25,10 @@ This Express TypeScript server (`server/`) is the **shared backend** consumed by
 | `CLAUDE_VISION_MODEL` | `claude-sonnet-5-5` | Claude model for `POST /api/analyze-scene` |
 | `CLAUDE_MUTATION_MODEL` | `claude-haiku-5-5` | Claude model for `POST /api/mutate-rules` |
 | `PORT` | `8787` | Port to listen on |
+| `HOST` | `0.0.0.0` | Bind address (`0.0.0.0` for LAN/mobile, or `127.0.0.1` for local-only) |
+| `API_SHARED_SECRET` | *(optional)* | When set, `/api/analyze-scene` and `/api/mutate-rules` require `X-API-Secret: <secret>` or `Authorization: Bearer <secret>` |
+| `RATE_LIMIT_ANALYZE_PER_MIN` | `20` | Per-IP rate limit per minute for `/api/analyze-scene` |
+| `RATE_LIMIT_MUTATE_PER_MIN` | `90` | Per-IP rate limit per minute for `/api/mutate-rules` |
 | `MOCK_APIS` | `0` | Set to `1` to return realistic canned responses (and ignore filler like `"whoa nice"`) with no API key |
 
 ---
@@ -213,7 +217,9 @@ All `4xx` / `5xx` responses return typed JSON:
 
 Common error codes:
 - `400`: `INVALID_BODY`, `INVALID_JSON`, `MISSING_IMAGE`, `INVALID_IMAGE_FORMAT`, `INVALID_IMAGE_OBJECT`, `UNSUPPORTED_MEDIA_TYPE`, `INVALID_BASE64`, `EMPTY_IMAGE`, `MISSING_PHRASE`, `PHRASE_TOO_LONG`, `INVALID_GAME_RULES`, `INVALID_OBJECTS`
+- `401`: `UNAUTHORIZED` (when `API_SHARED_SECRET` is configured and header is missing or invalid)
 - `413`: `IMAGE_TOO_LARGE`, `PAYLOAD_TOO_LARGE`
+- `429`: `RATE_LIMITED` (per-IP rate limit exceeded)
 - `503`: `MISSING_ANTHROPIC_KEY` (when `ANTHROPIC_API_KEY` is unset and `MOCK_APIS` is not `1`)
 - `502`: `CLAUDE_VISION_FAILED`, `CLAUDE_MUTATION_FAILED`
 

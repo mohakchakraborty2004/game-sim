@@ -14,9 +14,13 @@ app.listen(PORT, HOST, () => {
   const mockApis = isMockApisEnabled(process.env);
   const visionModel = process.env.CLAUDE_VISION_MODEL?.trim() || DEFAULT_CLAUDE_VISION_MODEL;
   const mutationModel = process.env.CLAUDE_MUTATION_MODEL?.trim() || DEFAULT_CLAUDE_MUTATION_MODEL;
+  const secretEnabled = Boolean(process.env.API_SHARED_SECRET?.trim());
 
   console.log(`\n🎮 Snap & Play Shared API listening on http://${HOST}:${PORT}`);
   console.log(`   Local URL:      http://localhost:${PORT}`);
+  console.log(
+    `   Auth & Limits:  rate-limited (${Number(process.env.RATE_LIMIT_ANALYZE_PER_MIN) || 20}/min analyze, ${Number(process.env.RATE_LIMIT_MUTATE_PER_MIN) || 90}/min mutate)${secretEnabled ? ' + API_SHARED_SECRET required' : ''}`,
+  );
   console.log(
     `   Claude Vision:  ${mockApis ? `MOCK_APIS=1 (${visionModel})` : claudeReady ? `configured (${visionModel})` : 'missing ANTHROPIC_API_KEY'}`,
   );
