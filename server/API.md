@@ -22,14 +22,17 @@ This Express TypeScript server (`server/`) is the **shared backend** consumed by
 | Variable | Default | Description |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | *(required unless `MOCK_APIS=1`)* | Server-side Anthropic API key |
-| `CLAUDE_VISION_MODEL` | `claude-sonnet-5-5` | Claude model for `POST /api/analyze-scene` |
-| `CLAUDE_MUTATION_MODEL` | `claude-haiku-5-5` | Claude model for `POST /api/mutate-rules` |
+| `CLAUDE_VISION_MODEL` | `claude-sonnet-5-5` | Claude model for Stage 1 Game Director (`POST /api/generate-game`) and `POST /api/analyze-scene` |
+| `CLAUDE_BUILDER_MODEL` | *(defaults to `CLAUDE_VISION_MODEL`)* | Claude model for Stage 2 Game Builder (`POST /api/generate-game`) and `POST /api/repair-game` |
+| `CLAUDE_BUILDER_MAX_TOKENS` | `16000` | Max output tokens for Stage 2 HTML game generation & repair (clamped `4000..32000`) |
+| `CLAUDE_BUILDER_TIMEOUT_MS` | `180000` | Request timeout in ms for Stage 2 builder & repair calls (minimum `30000`) |
+| `CLAUDE_MUTATION_MODEL` | `claude-haiku-5-5` | Claude model for Classic Level `POST /api/mutate-rules` |
 | `PORT` | `8787` | Port to listen on |
 | `HOST` | `0.0.0.0` | Bind address (`0.0.0.0` for LAN/mobile, or `127.0.0.1` for local-only) |
-| `API_SHARED_SECRET` | *(optional)* | When set, `/api/analyze-scene` and `/api/mutate-rules` require `X-API-Secret: <secret>` or `Authorization: Bearer <secret>` |
-| `RATE_LIMIT_ANALYZE_PER_MIN` | `20` | Per-IP rate limit per minute for `/api/analyze-scene` |
+| `API_SHARED_SECRET` | *(optional)* | When set, all `POST /api/*` routes require `X-API-Secret: <secret>` or `Authorization: Bearer <secret>` |
+| `RATE_LIMIT_ANALYZE_PER_MIN` | `20` | Per-IP rate limit per minute for `/api/generate-game`, `/api/repair-game`, and `/api/analyze-scene` |
 | `RATE_LIMIT_MUTATE_PER_MIN` | `90` | Per-IP rate limit per minute for `/api/mutate-rules` |
-| `MOCK_APIS` | `0` | Set to `1` to return realistic canned responses (and ignore filler like `"whoa nice"`) with no API key |
+| `MOCK_APIS` | `0` | Set to `1` to return deterministic mock concepts, built-in template games, and canned Classic Level responses with no API key |
 
 ---
 
@@ -47,9 +50,14 @@ Returns server readiness, active model IDs, and whether mock mode is enabled.
   "claudeConfigured": true,
   "mockApis": false,
   "visionModel": "claude-sonnet-5-5",
+  "builderModel": "claude-sonnet-5-5",
   "mutationModel": "claude-haiku-5-5",
   "models": {
     "vision": {
+      "id": "claude-sonnet-5-5",
+      "configured": true
+    },
+    "builder": {
       "id": "claude-sonnet-5-5",
       "configured": true
     },
@@ -63,7 +71,103 @@ Returns server readiness, active model IDs, and whether mock mode is enabled.
 
 ---
 
-### 2. `POST /api/analyze-scene`
+### 2. `POST /api/generate-game` (SSE Streaming — Endless Arcade Pipeline)
+
+Runs the two-stage **Image → Endless Arcade Game** pipeline (see [`docs/master-prompt.md`](../docs/master-prompt.md)):
+1. **Stage 1 Game Director (`CLAUDE_VISION_MODEL`)** analyzes the image with the `emit_game_concept` tool and honors all 6 `filters`.
+2. **Stage 2 Game Builder (`CLAUDE_BUILDER_MODEL`)** generates one self-contained HTML5 Canvas + WebAudio arcade game.
+
+Validation errors (missing/invalid/oversized image, missing API key) return typed JSON (`400`, `413`, `503`) **before** streaming begins. Once validated, the endpoint streams **Server-Sent Events** (`Content-Type: text/event-stream; charset=utf-8`), with each event encoded as `data: <json>\n\n`.
+
+**Request JSON Body (`GenerateGameRequest`):**
+```json
+{
+  "image": "data:image/jpeg;base64,/9j/4AAQSkZJRg...",
+  "sceneHint": "Optional short hint",
+  "filters": {
+    "genre": "auto",
+    "cameraView": "auto",
+    "graphicsStyle": "auto",
+    "colorGrading": "auto",
+    "vibe": "auto",
+    "difficulty": "auto"
+  }
+}
+```
+
+> `image` accepts either a base64 data URL or `{ mediaType, base64 }`. Every filter defaults to `"auto"`.
+
+**Streamed SSE Events (`GenerateGameStreamEvent`):**
+
+1. `status` — Stage lifecycle updates:
+   ```json
+   { "type": "status", "stage": "director", "message": "Claude Game Director is studying your image…", "progress": 12 }
+   ```
+2. `concept` — Emitted immediately after Stage 1 finishes so the UI renders the Game Concept Card right away:
+   ```json
+   {
+     "type": "concept",
+     "concept": { "title": "Turbo Sketch Drift", "tagline": "...", "detectedSubjects": ["..."], "genre": "lane_racer", "..." : "..." },
+     "model": "claude-sonnet-5-5",
+     "source": "claude",
+     "latencyMs": 1420
+   }
+   ```
+3. `progress` — Incremental Stage 2 build progress while HTML streams:
+   ```json
+   { "type": "progress", "stage": "builder", "chars": 6400, "estimatedLines": 190, "message": "Coding game engine… ~190 lines (6 KB)", "progress": 54 }
+   ```
+4. `complete` — Final validated self-contained HTML (automatically falls back to a built-in genre template with `fallbackUsed: true, source: "template"` if Stage 2 fails or produces unsafe external URLs):
+   ```json
+   {
+     "type": "complete",
+     "concept": { "..." : "..." },
+     "html": "<!DOCTYPE html>...",
+     "source": "claude",
+     "fallbackUsed": false,
+     "directorModel": "claude-sonnet-5-5",
+     "builderModel": "claude-sonnet-5-5",
+     "totalLatencyMs": 12400
+   }
+   ```
+5. `error` — Emitted if Stage 1 Game Director fails mid-stream:
+   ```json
+   { "type": "error", "code": "CLAUDE_DIRECTOR_FAILED", "error": "...", "model": "claude-sonnet-5-5" }
+   ```
+
+> **Host Safety & Injection:** Before loading into `<iframe sandbox="allow-scripts">` (NO `allow-same-origin`), the client runs `prepareSandboxedGameHtml(html, downscaledImage)` from `shared/guardrails.ts` to verify zero external script/src/network URLs, inject the strict CSP meta tag (`default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'`), and inject `window.SNAP_IMAGE` before the game script executes.
+
+---
+
+### 3. `POST /api/repair-game`
+
+Runs one repair call against `CLAUDE_BUILDER_MODEL` when the sandboxed game iframe reports `snap:error` or fails to send `snap:ready` within 8 seconds. If the repair call fails, returns unsafe HTML, or `forceTemplate: true` is passed, the server returns a built-in fallback template game (`lane_runner`, `one_tap_flyer`, `dodger`, or `vertical_jumper`) parameterized by `concept`.
+
+**Request JSON Body (`RepairGameRequest`):**
+```json
+{
+  "html": "<!DOCTYPE html>...",
+  "error": "ReferenceError: player is not defined",
+  "concept": { "title": "Turbo Sketch Drift", "genre": "lane_racer", "..." : "..." },
+  "filters": { "genre": "lane_racer" },
+  "forceTemplate": false
+}
+```
+
+**Response `200 OK` (`RepairGameResponse`):**
+```json
+{
+  "html": "<!DOCTYPE html>...",
+  "model": "claude-sonnet-5-5",
+  "source": "claude",
+  "latencyMs": 4200,
+  "fallbackUsed": false
+}
+```
+
+---
+
+### 4. `POST /api/analyze-scene` (Classic Level & Expo)
 
 Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, structured tool use with `tool_choice: "auto"` + JSON-only retry fallback + defensive markdown fence stripping + playability guardrails) and returns a playable 2D platformer level blueprint with normalized `[0.0, 1.0]` coordinates.
 
@@ -173,7 +277,7 @@ Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, struct
 
 ---
 
-### 3. `POST /api/mutate-rules`
+### 5. `POST /api/mutate-rules` (Classic Level & Expo)
 
 Evaluates a spoken or typed phrase against the current `gameRules` and `objects` via Claude (`CLAUDE_MUTATION_MODEL`, structured tool use with `tool_choice: "auto"` + JSON-only retry fallback + physics range clamping) and returns either `{ "ignored": true }` for casual filler or a hot-applicable mutation patch.
 

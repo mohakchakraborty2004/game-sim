@@ -8,10 +8,18 @@ import {
   type CaptureMode,
   type CompactObjectSummary,
   type DoodleStroke,
+  type GameConcept,
+  type GameFilters,
   type GameRules,
 } from '../shared/types.js';
 import { describeStrokesForVisionPrompt } from '../shared/geometry.js';
 import { extractJsonFromText } from '../shared/guardrails.js';
+import {
+  composeBuilderPrompt,
+  composeDirectorPrompt,
+  composeRepairPrompt,
+  EMIT_GAME_CONCEPT_TOOL,
+} from './prompts/gamePrompts.js';
 
 export type SupportedImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
 
@@ -29,6 +37,31 @@ export interface RuleMutationInput {
   objects: CompactObjectSummary[];
 }
 
+export interface GameDirectorInput {
+  imageBase64: string;
+  mimeType: SupportedImageMediaType;
+  filters: GameFilters;
+  sceneHint?: string;
+}
+
+export interface GameBuilderProgress {
+  chars: number;
+  estimatedLines: number;
+}
+
+export interface GameBuilderInput {
+  concept: GameConcept;
+  filters: GameFilters;
+  onProgress?: (progress: GameBuilderProgress) => void;
+}
+
+export interface GameRepairInput {
+  html: string;
+  error: string;
+  concept: GameConcept;
+  filters: GameFilters;
+}
+
 export interface AiProviders {
   analyzeScene: (
     input: SceneAnalysisInput,
@@ -36,13 +69,25 @@ export interface AiProviders {
   mutateRules: (
     input: RuleMutationInput,
   ) => Promise<{ raw: unknown; model: string; source: 'claude' | 'mock' }>;
+  directGameConcept?: (
+    input: GameDirectorInput,
+  ) => Promise<{ raw: unknown; model: string; source: 'claude' | 'mock' }>;
+  buildGameHtml?: (
+    input: GameBuilderInput,
+  ) => Promise<{ html: string; model: string; source: 'claude' | 'mock' }>;
+  repairGameHtml?: (
+    input: GameRepairInput,
+  ) => Promise<{ html: string; model: string; source: 'claude' | 'mock' }>;
   isClaudeConfigured: () => boolean;
   getVisionModel: () => string;
+  getBuilderModel?: () => string;
   getMutationModel: () => string;
 }
 
 export const DEFAULT_CLAUDE_VISION_MODEL = 'claude-sonnet-5-5';
 export const DEFAULT_CLAUDE_MUTATION_MODEL = 'claude-haiku-5-5';
+export const DEFAULT_BUILDER_MAX_TOKENS = 16000;
+export const DEFAULT_BUILDER_TIMEOUT_MS = 180_000;
 
 export const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
   name: 'emit_level_blueprint',
@@ -367,13 +412,32 @@ async function runStructuredMessage(
   }
 }
 
+function extractTextFromClaudeMessage(message: Anthropic.Message): string {
+  const parts = message.content
+    .filter((block): block is Anthropic.TextBlock => block.type === 'text')
+    .map((block) => block.text);
+  const combined = parts.join('').trim();
+  if (!combined) {
+    const err = new Error('Claude returned no HTML text content.');
+    (err as Error & { code?: string }).code = 'INVALID_MODEL_OUTPUT';
+    throw err;
+  }
+  return combined;
+}
+
 export function createLiveAiProviders(
   env: NodeJS.ProcessEnv = process.env,
-  clientFactory: (apiKey: string) => AnthropicClientLike = (apiKey) => new Anthropic({ apiKey }),
+  clientFactory: (apiKey: string) => AnthropicClientLike = (apiKey) =>
+    new Anthropic({ apiKey, timeout: DEFAULT_BUILDER_TIMEOUT_MS }),
 ): AiProviders {
   const getAnthropicKey = () => env.ANTHROPIC_API_KEY?.trim() || '';
   const getVisionModel = () => env.CLAUDE_VISION_MODEL?.trim() || DEFAULT_CLAUDE_VISION_MODEL;
+  const getBuilderModel = () => env.CLAUDE_BUILDER_MODEL?.trim() || getVisionModel();
   const getMutationModel = () => env.CLAUDE_MUTATION_MODEL?.trim() || DEFAULT_CLAUDE_MUTATION_MODEL;
+  const getBuilderMaxTokens = () =>
+    Math.min(32_000, Math.max(4000, Number(env.CLAUDE_BUILDER_MAX_TOKENS) || DEFAULT_BUILDER_MAX_TOKENS));
+  const getBuilderTimeoutMs = () =>
+    Math.max(30_000, Number(env.CLAUDE_BUILDER_TIMEOUT_MS) || DEFAULT_BUILDER_TIMEOUT_MS);
 
   const requireClient = () => {
     const apiKey = getAnthropicKey();
@@ -389,6 +453,7 @@ export function createLiveAiProviders(
   return {
     isClaudeConfigured: () => Boolean(getAnthropicKey()),
     getVisionModel,
+    getBuilderModel,
     getMutationModel,
 
     async analyzeScene({ imageBase64, mimeType, sceneHint, strokes, captureMode }: SceneAnalysisInput) {
@@ -470,6 +535,124 @@ export function createLiveAiProviders(
 
       return {
         raw,
+        model,
+        source: 'claude',
+      };
+    },
+
+    async directGameConcept({ imageBase64, mimeType, filters, sceneHint }: GameDirectorInput) {
+      const client = requireClient();
+      const model = getVisionModel();
+      const { system, userText } = composeDirectorPrompt(filters, sceneHint);
+
+      const raw = await runStructuredMessage(client, EMIT_GAME_CONCEPT_TOOL, {
+        model,
+        max_tokens: 2600,
+        system,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: mimeType,
+                  data: imageBase64,
+                },
+              },
+              {
+                type: 'text',
+                text: userText,
+              },
+            ],
+          },
+        ],
+      });
+
+      return {
+        raw,
+        model,
+        source: 'claude',
+      };
+    },
+
+    async buildGameHtml({ concept, filters, onProgress }: GameBuilderInput) {
+      const client = requireClient();
+      const model = getBuilderModel();
+      const maxTokens = getBuilderMaxTokens();
+      const timeout = getBuilderTimeoutMs();
+      const { system, userText } = composeBuilderPrompt(concept, filters);
+
+      const params: Anthropic.MessageCreateParamsNonStreaming = {
+        model,
+        max_tokens: maxTokens,
+        system,
+        messages: [
+          {
+            role: 'user',
+            content: userText,
+          },
+        ],
+      };
+
+      const streamFn = (client.messages as unknown as { stream?: Anthropic['messages']['stream'] }).stream;
+      if (typeof streamFn === 'function') {
+        const stream = streamFn.call(client.messages, params, { timeout });
+        let chars = 0;
+        let newlines = 0;
+        let lastEmittedChars = 0;
+        stream.on('text', (delta: string) => {
+          chars += delta.length;
+          for (let i = 0; i < delta.length; i++) {
+            if (delta.charCodeAt(i) === 10) newlines += 1;
+          }
+          if (onProgress && chars - lastEmittedChars >= 450) {
+            lastEmittedChars = chars;
+            onProgress({ chars, estimatedLines: newlines + 1 });
+          }
+        });
+        const finalMsg = await stream.finalMessage();
+        const html = extractTextFromClaudeMessage(finalMsg);
+        if (onProgress) {
+          onProgress({ chars: html.length, estimatedLines: html.split('\n').length });
+        }
+        return { html, model, source: 'claude' };
+      }
+
+      const message = await client.messages.create(params, { timeout });
+      const html = extractTextFromClaudeMessage(message);
+      if (onProgress) {
+        onProgress({ chars: html.length, estimatedLines: html.split('\n').length });
+      }
+      return { html, model, source: 'claude' };
+    },
+
+    async repairGameHtml({ html: brokenHtml, error, concept, filters }: GameRepairInput) {
+      const client = requireClient();
+      const model = getBuilderModel();
+      const maxTokens = getBuilderMaxTokens();
+      const timeout = getBuilderTimeoutMs();
+      const { system, userText } = composeRepairPrompt(brokenHtml, error, concept, filters);
+
+      const message = await client.messages.create(
+        {
+          model,
+          max_tokens: maxTokens,
+          system,
+          messages: [
+            {
+              role: 'user',
+              content: userText,
+            },
+          ],
+        },
+        { timeout },
+      );
+
+      const repairedHtml = extractTextFromClaudeMessage(message);
+      return {
+        html: repairedHtml,
         model,
         source: 'claude',
       };

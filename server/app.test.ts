@@ -214,9 +214,11 @@ describe('Express Shared API routes (Claude API)', () => {
     expect(res.body.claudeConfigured).toBe(true);
     expect(res.body.mockApis).toBe(true);
     expect(res.body.visionModel).toBe(DEFAULT_CLAUDE_VISION_MODEL);
+    expect(res.body.builderModel).toBe(DEFAULT_CLAUDE_VISION_MODEL);
     expect(res.body.mutationModel).toBe(DEFAULT_CLAUDE_MUTATION_MODEL);
     expect(res.body.models).toEqual({
       vision: { id: DEFAULT_CLAUDE_VISION_MODEL, configured: true },
+      builder: { id: DEFAULT_CLAUDE_VISION_MODEL, configured: true },
       mutation: { id: DEFAULT_CLAUDE_MUTATION_MODEL, configured: true },
     });
   });
@@ -888,6 +890,216 @@ describe('Express Shared API routes (Claude API)', () => {
         moveSpeed: 820,
         maxJumps: 8,
       });
+    });
+  });
+
+  describe('POST /api/generate-game & POST /api/repair-game (Endless Arcade pipeline)', () => {
+    function parseSseEvents(rawBody: string): Array<Record<string, unknown>> {
+      return rawBody
+        .split(/\n\n+/)
+        .map((block) =>
+          block
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trimStart())
+            .join('\n')
+            .trim(),
+        )
+        .filter(Boolean)
+        .map((json) => JSON.parse(json) as Record<string, unknown>);
+    }
+
+    it('defaults CLAUDE_BUILDER_MODEL to CLAUDE_VISION_MODEL and allows overriding it', () => {
+      const sameAsVision = createLiveAiProviders({
+        CLAUDE_VISION_MODEL: 'claude-vision-custom',
+      });
+      expect(sameAsVision.getBuilderModel?.()).toBe('claude-vision-custom');
+
+      const separateBuilder = createLiveAiProviders({
+        CLAUDE_VISION_MODEL: 'claude-vision-custom',
+        CLAUDE_BUILDER_MODEL: 'claude-builder-custom',
+      });
+      expect(separateBuilder.getBuilderModel?.()).toBe('claude-builder-custom');
+    });
+
+    it('rejects missing/invalid image on POST /api/generate-game with 400 JSON before streaming', async () => {
+      const r1 = await request(app).post('/api/generate-game').send({}).expect(400);
+      expect(r1.body.code).toBe('MISSING_IMAGE');
+
+      const r2 = await request(app)
+        .post('/api/generate-game')
+        .send({ image: 'https://example.com/nope.png' })
+        .expect(400);
+      expect(r2.body.code).toBe('INVALID_IMAGE_FORMAT');
+    });
+
+    it('streams status -> concept -> progress -> complete via SSE in MOCK_APIS mode and honors all 6 filters', async () => {
+      const res = await request(app)
+        .post('/api/generate-game')
+        .send({
+          image: SAMPLE_PNG_DATA_URL,
+          sceneHint: 'A doodle of a car on a highway',
+          filters: {
+            genre: 'lane_racer',
+            cameraView: 'pseudo_3d_lanes',
+            graphicsStyle: 'your_doodle',
+            colorGrading: 'synthwave',
+            vibe: 'full_brainrot',
+            difficulty: 'speedrun_ramp',
+          },
+        })
+        .expect(200);
+
+      expect(res.headers['content-type']).toContain('text/event-stream');
+      const events = parseSseEvents(res.text);
+      const types = events.map((e) => e.type);
+
+      expect(types).toContain('status');
+      expect(types).toContain('concept');
+      expect(types).toContain('progress');
+      expect(types[types.length - 1]).toBe('complete');
+
+      const conceptEvent = events.find((e) => e.type === 'concept') as {
+        concept: Record<string, unknown>;
+      };
+      expect(conceptEvent.concept.genre).toBe('lane_racer');
+      expect(conceptEvent.concept.cameraView).toBe('pseudo_3d_lanes');
+      expect(conceptEvent.concept.vibe).toBe('full_brainrot');
+      expect(conceptEvent.concept.difficulty).toBe('speedrun_ramp');
+
+      const completeEvent = events[events.length - 1] as {
+        html: string;
+        source: string;
+        fallbackUsed: boolean;
+      };
+      expect(completeEvent.source).toBe('mock');
+      expect(completeEvent.fallbackUsed).toBe(false);
+      expect(completeEvent.html).toContain('<!DOCTYPE html>');
+      expect(completeEvent.html).toContain("type: 'snap:ready'");
+    });
+
+    it('returns 503 MISSING_ANTHROPIC_KEY when live mode has no API key', async () => {
+      const noKeyApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        providers: createLiveAiProviders({}),
+      });
+      const res = await request(noKeyApp)
+        .post('/api/generate-game')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(503);
+      expect(res.body.code).toBe('MISSING_ANTHROPIC_KEY');
+    });
+
+    it('falls back to a built-in template when Stage 2 returns unsafe external script HTML', async () => {
+      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const unsafeBuilderApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        providers: {
+          isClaudeConfigured: () => true,
+          getVisionModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getBuilderModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getMutationModel: () => DEFAULT_CLAUDE_MUTATION_MODEL,
+          analyzeScene: async () => ({ raw: {}, model: DEFAULT_CLAUDE_VISION_MODEL, source: 'claude' }),
+          mutateRules: async () => ({ raw: { ignored: true }, model: DEFAULT_CLAUDE_MUTATION_MODEL, source: 'claude' }),
+          directGameConcept: async () => ({
+            raw: {
+              title: 'Bird Flap',
+              tagline: 'Flap past clouds!',
+              detectedSubjects: ['Bird', 'Cloud'],
+              genre: 'one_tap_flyer',
+              cameraView: 'side_scroller',
+              whyThisGame: 'A bird wants to flap.',
+            },
+            model: DEFAULT_CLAUDE_VISION_MODEL,
+            source: 'claude',
+          }),
+          buildGameHtml: async () => ({
+            html: '<!DOCTYPE html><html><head><script src="https://evil.cdn/x.js"></script></head><body><canvas></canvas><script>x()</script></body></html>',
+            model: DEFAULT_CLAUDE_VISION_MODEL,
+            source: 'claude',
+          }),
+        },
+      });
+
+      const res = await request(unsafeBuilderApp)
+        .post('/api/generate-game')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(200);
+
+      const events = parseSseEvents(res.text);
+      const complete = events[events.length - 1] as {
+        source: string;
+        fallbackUsed: boolean;
+        templateId?: string;
+        html: string;
+      };
+      expect(complete.source).toBe('template');
+      expect(complete.fallbackUsed).toBe(true);
+      expect(complete.templateId).toBe('one_tap_flyer');
+      expect(complete.html).not.toContain('evil.cdn');
+      consoleWarnSpy.mockRestore();
+    });
+
+    it('POST /api/repair-game validates body, repairs in mock mode, and falls back to template when repair fails or forceTemplate=true', async () => {
+      await request(app).post('/api/repair-game').send({}).expect(400);
+      await request(app).post('/api/repair-game').send({ html: '<html></html>' }).expect(400);
+
+      const mockRepaired = await request(app)
+        .post('/api/repair-game')
+        .send({
+          html: '<html><body>broken</body></html>',
+          error: 'ReferenceError: foo is not defined',
+          concept: { title: 'Test Flyer', genre: 'one_tap_flyer' },
+        })
+        .expect(200);
+      expect(mockRepaired.body.source).toBe('mock');
+      expect(mockRepaired.body.fallbackUsed).toBe(false);
+      expect(mockRepaired.body.html).toContain('<!DOCTYPE html>');
+
+      const forced = await request(app)
+        .post('/api/repair-game')
+        .send({
+          html: '<html><body>broken</body></html>',
+          error: 'Timeout',
+          concept: { title: 'Test Jumper', genre: 'vertical_jumper' },
+          forceTemplate: true,
+        })
+        .expect(200);
+      expect(forced.body.source).toBe('template');
+      expect(forced.body.fallbackUsed).toBe(true);
+      expect(forced.body.templateId).toBe('vertical_jumper');
+
+      const consoleWarnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const failingRepairApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        providers: {
+          isClaudeConfigured: () => true,
+          getVisionModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getBuilderModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getMutationModel: () => DEFAULT_CLAUDE_MUTATION_MODEL,
+          analyzeScene: async () => ({ raw: {}, model: DEFAULT_CLAUDE_VISION_MODEL, source: 'claude' }),
+          mutateRules: async () => ({ raw: { ignored: true }, model: DEFAULT_CLAUDE_MUTATION_MODEL, source: 'claude' }),
+          repairGameHtml: async () => {
+            throw new Error('Upstream 529 overloaded');
+          },
+        },
+      });
+
+      const recovered = await request(failingRepairApp)
+        .post('/api/repair-game')
+        .send({
+          html: '<html><body>broken</body></html>',
+          error: 'TypeError: boom',
+          concept: { title: 'Test Dodger', genre: 'dodge_survive' },
+        })
+        .expect(200);
+      expect(recovered.body.source).toBe('template');
+      expect(recovered.body.fallbackUsed).toBe(true);
+      expect(recovered.body.templateId).toBe('dodger');
+      consoleWarnSpy.mockRestore();
     });
   });
 });

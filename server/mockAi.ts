@@ -1,6 +1,8 @@
 import type {
   CompactObjectSummary,
   DoodleStroke,
+  GameConcept,
+  GameFilters,
   GameRules,
   LevelObject,
   ObjectMutation,
@@ -8,6 +10,7 @@ import type {
 } from '../shared/types.js';
 import { ROLE_DEFAULT_COLORS } from '../shared/types.js';
 import { strokesToSurfaces } from '../shared/geometry.js';
+import { sanitizeGameFilters, validateAndSanitizeGameConcept } from '../shared/guardrails.js';
 
 const FILLER_PATTERNS: RegExp[] = [
   /^(whoa|woah|wow|nice|cool|awesome|sick|sweet|oh|ooh|ahh|aha|haha|hehe|lol|lmao|oops|uh|um|hmm|hey|yo|wait|hold on|wait a second|oh no|let'?s go|lets go|no way|bro|dude|okay|ok|alright|good|great|yeah|yes|yep|nah|nope|what|huh|damn|dang|shoot|whoa nice|oh man|so close|almost|got it|yay|woo|woohoo)[!.,?\s]*$/i,
@@ -527,4 +530,236 @@ export function buildMockMutation(
     ...(spawnEnemies.length > 0 ? { spawnEnemies } : {}),
     announcerLine: `${callouts.join(' + ')}!`,
   };
+}
+
+/**
+ * Deterministic Stage 1 Game Concept generator for MOCK_APIS mode and offline testing.
+ * Honors all 6 player filters and adapts flavor to optional sceneHint.
+ */
+export function buildMockGameConcept(
+  filtersInput?: Partial<GameFilters>,
+  sceneHint?: string,
+): GameConcept {
+  const filters = sanitizeGameFilters(filtersInput);
+  const hint = (sceneHint || '').toLowerCase();
+
+  let base: Record<string, unknown>;
+
+  if (/\b(car|truck|road|race|highway|wheel|drive)\b/.test(hint)) {
+    base = {
+      title: 'Turbo Sketch Drift',
+      tagline: 'Weave through infinite sketchy highway traffic at absurd speed!',
+      detectedSubjects: ['Hand-drawn Car', 'Winding Road', 'Traffic Cones', 'Turbo Sparks'],
+      genre: 'lane_racer',
+      cameraView: 'pseudo_3d_lanes',
+      whyThisGame: 'A car on a road begs to become a 3-lane endless highway racer with nitro hops.',
+      player: {
+        name: 'Sketch Racer',
+        fromImage: 'Hand-drawn car in the foreground',
+        look: 'Cutout doodle car with glowing tire trails',
+        abilities: ['3-lane drift', 'Nitro hop over cones'],
+        cropBox: { x: 0.22, y: 0.42, w: 0.48, h: 0.36 },
+      },
+      obstacles: [
+        {
+          name: 'Rogue Cone',
+          fromImage: 'Roadside hazard scribble',
+          behavior: 'Rushes down a highway lane toward your bumper',
+          spawnRule: 'Spawns in single and double-lane patterns as speed ramps',
+          visual: 'High-contrast hazard cutout',
+          cropBox: { x: 0.65, y: 0.55, w: 0.24, h: 0.26 },
+        },
+        {
+          name: 'Pothole Slammer',
+          fromImage: 'Dark road patch',
+          behavior: 'Blocks a lane unless you switch or nitro hop',
+          spawnRule: 'Appears after 20 seconds',
+          visual: 'Jagged dark hazard mark',
+        },
+      ],
+      collectibles: [
+        {
+          name: 'Nitro Spark',
+          fromImage: 'Bright road highlight',
+          behavior: 'Spinning golden spark that boosts score and combo',
+          spawnRule: 'Lines up along daring lane changes',
+          visual: 'Glowing arcade star',
+        },
+      ],
+      powerUps: [
+        {
+          name: 'Bumper Shield',
+          fromImage: 'Chrome gleam',
+          behavior: 'Absorbs one crash and triggers a hype callout',
+          spawnRule: 'Every 14 seconds',
+          visual: 'Cyan energy ring',
+        },
+      ],
+      enemies: [],
+      gameOverText: 'FENDER BENDER! BACK ON THE ASPHALT!',
+      deathLines: {
+        'Rogue Cone': 'Coned at 140 MPH! That orange plastic won.',
+        'Pothole Slammer': 'Swallowed whole by a sketchy pothole!',
+      },
+    };
+  } else if (/\b(bird|wing|cloud|sky|plane|fly|flap)\b/.test(hint)) {
+    base = {
+      title: 'Cloud Flap Frenzy',
+      tagline: 'One-tap your way through endless sky pillars and storm clouds!',
+      detectedSubjects: ['Winged Hero', 'Fluffy Clouds', 'Sky Towers', 'Sunbeams'],
+      genre: 'one_tap_flyer',
+      cameraView: 'side_scroller',
+      whyThisGame: 'A flying subject and open sky naturally turn into a snappy one-tap flyer.',
+      player: {
+        name: 'Sky Flapper',
+        fromImage: 'Flying subject in the middle',
+        look: 'Flapping image cutout that tilts with velocity',
+        abilities: ['Instant one-tap flap', 'Tight gap threading'],
+        cropBox: { x: 0.24, y: 0.28, w: 0.42, h: 0.36 },
+      },
+      obstacles: [
+        {
+          name: 'Storm Pillar',
+          fromImage: 'Vertical cloud/background column',
+          behavior: 'Scrolls left with narrow glowing gaps',
+          spawnRule: 'Spawns steadily with tightening gap height',
+          visual: 'Tall neon-edged barrier',
+          cropBox: { x: 0.68, y: 0.2, w: 0.24, h: 0.6 },
+        },
+      ],
+      collectibles: [
+        {
+          name: 'Feather Coin',
+          fromImage: 'Bright highlight',
+          behavior: 'Floats in the sweet spot of each gap',
+          spawnRule: 'One per gate',
+          visual: 'Golden spinning star',
+        },
+      ],
+      powerUps: [
+        {
+          name: 'Tailwind Bubble',
+          fromImage: 'Cloud puff',
+          behavior: 'Shields one mid-air bonk',
+          spawnRule: 'Every 12 seconds',
+          visual: 'Glowing cyan shield orb',
+        },
+      ],
+      enemies: [],
+      gameOverText: 'CRASH LANDING! FLAP AGAIN!',
+      deathLines: {
+        'Storm Pillar': 'Bonked straight into a Storm Pillar!',
+        'the Ground': 'Gravity remains undefeated.',
+      },
+    };
+  } else if (/\b(stair|climb|tower|jump|cat|mountain|shelf)\b/.test(hint)) {
+    base = {
+      title: 'Infinite Climb Hop',
+      tagline: 'Bounce skyward off sketchy ledges and dodge airborne chaos!',
+      detectedSubjects: ['Agile Jumper', 'Stacked Ledges', 'Spring Pads', 'Sky Critter'],
+      genre: 'vertical_jumper',
+      cameraView: 'vertical_scroller',
+      whyThisGame: 'Vertical structure and heights immediately invite an endless upward jumper.',
+      player: {
+        name: 'Bounce Hero',
+        fromImage: 'Main foreground character',
+        look: 'Cutout sprite with energetic bounce squash',
+        abilities: ['Wrap-around horizontal steer', 'Stomp hazards from above'],
+        cropBox: { x: 0.26, y: 0.3, w: 0.44, h: 0.4 },
+      },
+      obstacles: [
+        {
+          name: 'Grumpy Drone',
+          fromImage: 'Upper scene object',
+          behavior: 'Patrols horizontally across upper altitude lanes',
+          spawnRule: 'Appears above 300px climb',
+          visual: 'Hovering cutout hazard',
+          cropBox: { x: 0.62, y: 0.2, w: 0.26, h: 0.26 },
+        },
+      ],
+      collectibles: [
+        {
+          name: 'Altitude Gem',
+          fromImage: 'Bright accent',
+          behavior: 'Hovers over risky moving platforms',
+          spawnRule: 'Randomly placed above ledges',
+          visual: 'Sparkling star',
+        },
+      ],
+      powerUps: [
+        {
+          name: 'Super Spring',
+          fromImage: 'Coil highlight',
+          behavior: 'Launches skyward with temporary shield',
+          spawnRule: 'Every 15 platforms',
+          visual: 'Electric boost orb',
+        },
+      ],
+      enemies: [],
+      gameOverText: 'LONG WAY DOWN! BOUNCE BACK!',
+      deathLines: {
+        'Grumpy Drone': 'Body-checked by a Grumpy Drone mid-leap!',
+        'the Endless Abyss': 'Missed the ledge and met the abyss!',
+      },
+    };
+  } else {
+    base = {
+      title: 'Desk Escape Rush',
+      tagline: 'Roll down an infinite desk dodging rogue staplers & grabbing sparks!',
+      detectedSubjects: ['Soda Can Hero', 'Messy Desk Runway', 'Coffee Mug', 'Rogue Stapler'],
+      genre: 'endless_runner',
+      cameraView: 'pseudo_3d_lanes',
+      whyThisGame: 'Everyday desk objects transform into a chaotic 3-lane endless escape run.',
+      player: {
+        name: 'Fizz Can Hero',
+        fromImage: 'Hero object near center of frame',
+        look: 'Cutout hero sprite with fizzy neon trail',
+        abilities: ['3-lane sidestep', 'Fizz jump over hazards'],
+        cropBox: { x: 0.25, y: 0.32, w: 0.36, h: 0.44 },
+      },
+      obstacles: [
+        {
+          name: 'Attack Stapler',
+          fromImage: 'Desk obstacle on the right',
+          behavior: 'Slides relentlessly down one of the 3 desk lanes',
+          spawnRule: 'Spawns in escalating waves as speed increases',
+          visual: 'Snapping cutout hazard with red neon outline',
+          cropBox: { x: 0.58, y: 0.5, w: 0.28, h: 0.3 },
+        },
+        {
+          name: 'Spilled Espresso',
+          fromImage: 'Coffee mug region',
+          behavior: 'Wide lane blocker you can jump clean over',
+          spawnRule: 'Mixes into waves after 20 seconds',
+          visual: 'Steaming dark splash hazard',
+        },
+      ],
+      collectibles: [
+        {
+          name: 'Fizz Bubble',
+          fromImage: 'Bright highlight in photo',
+          behavior: 'Awards points and builds up to a 4x combo multiplier',
+          spawnRule: 'Spawns in tempting lane trails',
+          visual: 'Golden glowing arcade orb',
+        },
+      ],
+      powerUps: [
+        {
+          name: 'Carbonation Shield',
+          fromImage: 'Neon glow accent',
+          behavior: 'Blocks one stapler collision with a huge burst',
+          spawnRule: 'Spawns every 12-16 seconds',
+          visual: 'Pulsing cyan energy ring',
+        },
+      ],
+      enemies: [],
+      gameOverText: 'CRUSHED AT THE OFFICE! RUN IT BACK!',
+      deathLines: {
+        'Attack Stapler': 'Stapled flat to the desk! HR has been notified.',
+        'Spilled Espresso': 'Wiped out in a scalding espresso slick!',
+      },
+    };
+  }
+
+  return validateAndSanitizeGameConcept(base, filters);
 }

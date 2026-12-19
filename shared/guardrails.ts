@@ -1,25 +1,55 @@
 import {
+  CAMERA_VIEW_FILTERS,
+  COLOR_GRADING_FILTERS,
+  CONCRETE_CAMERA_VIEWS,
+  CONCRETE_DIFFICULTY_LEVELS,
+  CONCRETE_GENRES,
+  CONCRETE_GRAPHICS_STYLES,
+  CONCRETE_VIBE_LEVELS,
+  DEFAULT_GAME_FILTERS,
   DEFAULT_GAME_RULES,
+  DIFFICULTY_FILTERS,
   ENEMY_TYPES,
   FILTER_MODES,
   GAME_ROLES,
+  GENRE_FILTERS,
   GEOMETRY_MODES,
+  GRAPHICS_STYLE_FILTERS,
   ROLE_DEFAULT_COLORS,
+  VIBE_LEVEL_FILTERS,
   WEATHER_TYPES,
+  type ArtDirectionSpec,
+  type CameraViewFilter,
   type CaptureMode,
+  type ColorGradingFilter,
+  type ConcreteCameraView,
+  type ConcreteDifficultyLevel,
+  type ConcreteGenre,
+  type ConcreteGraphicsStyle,
+  type ConcreteVibeLevel,
+  type DifficultyFilter,
   type DoodleStroke,
   type EnemySpawn,
   type EnemyType,
   type FilterMode,
+  type GameConcept,
+  type GameEntitySpec,
+  type GameFilters,
   type GameRole,
   type GameRules,
+  type GenreFilter,
   type GeometryMode,
+  type GraphicsStyleFilter,
+  type ImageCropSpec,
   type LevelBlueprint,
   type LevelObject,
   type MutationResponse,
+  type NormalizedCropBox,
   type ObjectMutation,
   type Point2D,
+  type ScreenShakeIntensity,
   type SurfaceSegment,
+  type VibeLevelFilter,
   type VisualFX,
   type WeatherType,
 } from './types.js';
@@ -979,4 +1009,847 @@ export function sanitizeMutationResponse(
     model,
     source,
   };
+}
+
+// ============================================================================
+// Endless Arcade Game Concept, Filter & Sandboxed HTML Guardrails
+// ============================================================================
+
+export const SANDBOX_CSP_POLICY =
+  "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'";
+
+const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const VALID_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+function normalizeEnumKey(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function matchEnum<T extends string>(
+  raw: unknown,
+  allowed: readonly T[],
+  fallback: T,
+  aliases?: Record<string, T>,
+): T {
+  const key = normalizeEnumKey(raw);
+  if (!key) return fallback;
+  if ((allowed as readonly string[]).includes(key)) {
+    return key as T;
+  }
+  if (aliases) {
+    for (const [needle, mapped] of Object.entries(aliases)) {
+      if (key.includes(needle)) return mapped;
+    }
+  }
+  return fallback;
+}
+
+const GENRE_ALIASES: Record<string, ConcreteGenre> = {
+  subway: 'endless_runner',
+  runner: 'endless_runner',
+  racer: 'lane_racer',
+  racing: 'lane_racer',
+  car: 'lane_racer',
+  drive: 'lane_racer',
+  flappy: 'one_tap_flyer',
+  flyer: 'one_tap_flyer',
+  flap: 'one_tap_flyer',
+  doodle_jump: 'vertical_jumper',
+  jumper: 'vertical_jumper',
+  climb: 'vertical_jumper',
+  shoot: 'shoot_em_up',
+  shmup: 'shoot_em_up',
+  asteroid: 'shoot_em_up',
+  dodge: 'dodge_survive',
+  survive: 'dodge_survive',
+  catch: 'catch_collect',
+  collect: 'catch_collect',
+  rhythm: 'rhythm_dash',
+  geometry: 'rhythm_dash',
+  dash: 'rhythm_dash',
+};
+
+const CAMERA_ALIASES: Record<string, ConcreteCameraView> = {
+  side: 'side_scroller',
+  top: 'top_down',
+  pseudo: 'pseudo_3d_lanes',
+  lane: 'pseudo_3d_lanes',
+  behind: 'pseudo_3d_lanes',
+  vertical: 'vertical_scroller',
+};
+
+const GRAPHICS_ALIASES: Record<string, ConcreteGraphicsStyle> = {
+  pixel: 'pixel_art_8bit',
+  '8bit': 'pixel_art_8bit',
+  neon: 'neon_vector',
+  vector: 'neon_vector',
+  doodle: 'your_doodle',
+  hand_drawn: 'your_doodle',
+  sketch: 'your_doodle',
+  flat: 'flat_minimal',
+  minimal: 'flat_minimal',
+  crt: 'retro_crt_arcade',
+  retro: 'retro_crt_arcade',
+  arcade: 'retro_crt_arcade',
+  paper: 'paper_cutout',
+  cutout: 'paper_cutout',
+};
+
+const COLOR_ALIASES: Record<string, ColorGradingFilter> = {
+  synth: 'synthwave',
+  game_boy: 'game_boy_green',
+  gameboy: 'game_boy_green',
+  pastel: 'pastel_dream',
+  noir: 'noir_mono',
+  mono: 'noir_mono',
+  vapor: 'vaporwave_acid',
+  acid: 'vaporwave_acid',
+  comic: 'high_contrast_comic',
+  contrast: 'high_contrast_comic',
+};
+
+const VIBE_ALIASES: Record<string, ConcreteVibeLevel> = {
+  chill: 'chill_coherent',
+  coherent: 'chill_coherent',
+  silly: 'silly',
+  unhinged: 'unhinged',
+  brainrot: 'full_brainrot',
+  meme: 'full_brainrot',
+};
+
+const DIFFICULTY_ALIASES: Record<string, ConcreteDifficultyLevel> = {
+  zen: 'zen',
+  easy: 'zen',
+  chill: 'zen',
+  normal: 'normal',
+  medium: 'normal',
+  sweaty: 'sweaty',
+  hard: 'sweaty',
+  speedrun: 'speedrun_ramp',
+  ramp: 'speedrun_ramp',
+};
+
+export function sanitizeGameFilters(raw: unknown): GameFilters {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_GAME_FILTERS };
+  }
+  const src = raw as Record<string, unknown>;
+  return {
+    genre: matchEnum<GenreFilter>(src.genre, GENRE_FILTERS, 'auto', GENRE_ALIASES),
+    cameraView: matchEnum<CameraViewFilter>(src.cameraView, CAMERA_VIEW_FILTERS, 'auto', CAMERA_ALIASES),
+    graphicsStyle: matchEnum<GraphicsStyleFilter>(
+      src.graphicsStyle,
+      GRAPHICS_STYLE_FILTERS,
+      'auto',
+      GRAPHICS_ALIASES,
+    ),
+    colorGrading: matchEnum<ColorGradingFilter>(
+      src.colorGrading,
+      COLOR_GRADING_FILTERS,
+      'auto',
+      COLOR_ALIASES,
+    ),
+    vibe: matchEnum<VibeLevelFilter>(src.vibe, VIBE_LEVEL_FILTERS, 'auto', VIBE_ALIASES),
+    difficulty: matchEnum<DifficultyFilter>(
+      src.difficulty,
+      DIFFICULTY_FILTERS,
+      'auto',
+      DIFFICULTY_ALIASES,
+    ),
+  };
+}
+
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (HEX_COLOR_RE.test(trimmed)) return trimmed;
+  return fallback;
+}
+
+export function sanitizeCropBox(raw: unknown): NormalizedCropBox | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const xNum = Number(src.x);
+  const yNum = Number(src.y);
+  const wNum = Number(src.w ?? src.width);
+  const hNum = Number(src.h ?? src.height);
+  if (![xNum, yNum, wNum, hNum].every(Number.isFinite)) return undefined;
+
+  const w = clamp(wNum, 0.04, 1);
+  const h = clamp(hNum, 0.04, 1);
+  const x = clamp(xNum, 0, Math.max(0, 1 - w));
+  const y = clamp(yNum, 0, Math.max(0, 1 - h));
+  return { x: round3(x), y: round3(y), w: round3(w), h: round3(h) };
+}
+
+function sanitizeString(raw: unknown, fallback: string, maxLen: number): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function sanitizeStringArray(raw: unknown, fallback: string[], maxItems: number, maxItemLen: number): string[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const cleaned = raw
+    .filter((v): v is string => typeof v === 'string')
+    .map((v) => v.replace(/\s+/g, ' ').trim().slice(0, maxItemLen))
+    .filter((v) => v.length > 0)
+    .slice(0, maxItems);
+  return cleaned.length > 0 ? cleaned : [...fallback];
+}
+
+function sanitizeEntityList(
+  raw: unknown,
+  fallback: GameEntitySpec[],
+  maxItems = 6,
+): GameEntitySpec[] {
+  if (!Array.isArray(raw)) return fallback;
+  const list: GameEntitySpec[] = [];
+  for (const item of raw.slice(0, maxItems)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const src = item as Record<string, unknown>;
+    const name = sanitizeString(src.name, '', 40);
+    if (!name) continue;
+    const cropBox = sanitizeCropBox(src.cropBox);
+    list.push({
+      name,
+      fromImage: sanitizeString(src.fromImage, name, 60),
+      behavior: sanitizeString(src.behavior, 'Moves across the arena toward the player', 140),
+      spawnRule: sanitizeString(src.spawnRule, 'Spawns procedurally on a ramping timer', 120),
+      visual: sanitizeString(src.visual, `Bold arcade silhouette of ${name}`, 120),
+      ...(cropBox ? { cropBox } : {}),
+    });
+  }
+  return list.length > 0 ? list : fallback;
+}
+
+const DEFAULT_PALETTE_BY_GRADE: Record<ColorGradingFilter, [string, string, string, string, string]> = {
+  auto: ['#0b1020', '#22d3ee', '#f472b6', '#facc15', '#f8fafc'],
+  synthwave: ['#120826', '#ff2a85', '#00f0ff', '#ffb800', '#f5e6ff'],
+  game_boy_green: ['#0f380f', '#306230', '#8bac0f', '#9bbc0f', '#cadc9f'],
+  pastel_dream: ['#231942', '#ffafcc', '#a2d2ff', '#cdb4db', '#fff8f0'],
+  noir_mono: ['#0a0a0c', '#26262b', '#737380', '#d4d4dc', '#fafafa'],
+  vaporwave_acid: ['#160c28', '#39ff14', '#ff00ff', '#00ffff', '#fff34d'],
+  high_contrast_comic: ['#111111', '#ff2e2e', '#ffe600', '#009dff', '#ffffff'],
+};
+
+const DEFAULT_CAMERA_BY_GENRE: Record<ConcreteGenre, ConcreteCameraView> = {
+  endless_runner: 'pseudo_3d_lanes',
+  lane_racer: 'pseudo_3d_lanes',
+  one_tap_flyer: 'side_scroller',
+  vertical_jumper: 'vertical_scroller',
+  shoot_em_up: 'vertical_scroller',
+  dodge_survive: 'top_down',
+  catch_collect: 'top_down',
+  rhythm_dash: 'side_scroller',
+};
+
+const DEFAULT_CONTROLS_BY_GENRE: Record<ConcreteGenre, { keyboard: string; touch: string; summary: string }> = {
+  endless_runner: {
+    keyboard: 'A/D or Left/Right to switch lanes, Space/Up to jump',
+    touch: 'Swipe or tap left/right side to steer, swipe up to jump',
+    summary: 'Left/Right lanes + Jump',
+  },
+  lane_racer: {
+    keyboard: 'A/D or Left/Right to steer lanes, Space/Up for nitro hop',
+    touch: 'Tap left/right half of screen to steer, double-tap for boost',
+    summary: 'Steer lanes + Boost',
+  },
+  one_tap_flyer: {
+    keyboard: 'Space, W, or Up Arrow to flap',
+    touch: 'Tap anywhere to flap',
+    summary: 'One-tap flap',
+  },
+  vertical_jumper: {
+    keyboard: 'A/D or Left/Right to steer mid-air',
+    touch: 'Drag or tap left/right side to steer',
+    summary: 'Steer onto platforms',
+  },
+  shoot_em_up: {
+    keyboard: 'WASD / Arrows to move (auto-fire, Space for burst)',
+    touch: 'Drag to move & auto-fire',
+    summary: 'Move & blast waves',
+  },
+  dodge_survive: {
+    keyboard: 'WASD or Arrow keys to dodge',
+    touch: 'Drag anywhere to weave through hazards',
+    summary: 'Move & survive',
+  },
+  catch_collect: {
+    keyboard: 'WASD or Left/Right to catch pickups & dodge hazards',
+    touch: 'Drag or tap left/right to catch',
+    summary: 'Catch & dodge',
+  },
+  rhythm_dash: {
+    keyboard: 'Space / Up / W to jump over beats & spikes',
+    touch: 'Tap anywhere to jump',
+    summary: 'One-tap rhythm jump',
+  },
+};
+
+const DIFFICULTY_DEFAULTS: Record<
+  ConcreteDifficultyLevel,
+  { startSpeed: number; speedRampPer10s: number; startSpawnRate: number; maxSpawnRate: number; lives: number }
+> = {
+  zen: { startSpeed: 180, speedRampPer10s: 12, startSpawnRate: 0.75, maxSpawnRate: 1.8, lives: 3 },
+  normal: { startSpeed: 240, speedRampPer10s: 26, startSpawnRate: 1.0, maxSpawnRate: 2.8, lives: 1 },
+  sweaty: { startSpeed: 300, speedRampPer10s: 38, startSpawnRate: 1.35, maxSpawnRate: 3.8, lives: 1 },
+  speedrun_ramp: { startSpeed: 280, speedRampPer10s: 58, startSpawnRate: 1.25, maxSpawnRate: 4.6, lives: 1 },
+};
+
+const DEFAULT_ANNOUNCER_LINES: Record<ConcreteVibeLevel, string[]> = {
+  chill_coherent: [
+    'Smooth run!',
+    'Clean dodge!',
+    'Keeping the rhythm!',
+    'Nice pickup!',
+    'In the zone!',
+    'Steady pace!',
+  ],
+  silly: [
+    'WHOA, slick move!',
+    'Not today, obstacle!',
+    'Bloop! Bonus secured!',
+    'Wobbly perfection!',
+    'Zoomies activated!',
+    'Wait, that actually worked?!',
+  ],
+  unhinged: [
+    'ABSOLUTE CHAOS ENERGY!',
+    'PHYSICS LEFT THE CHAT!',
+    'UNSTOPPABLE GREMLIN MODE!',
+    'DODGED BY ONE PIXEL!',
+    'THE SCOREBOARD IS SCREAMING!',
+    'PURE ARCADE MADNESS!',
+  ],
+  full_brainrot: [
+    'MAXIMUM OVERDRIVE +999 AURA!',
+    'ZERO THOUGHTS JUST VIBES!',
+    'LOCKED IN BEYOND REALITY!',
+    'CERTIFIED GOBLIN RUN!',
+    'TURBO COMBO GO BRRRR!',
+    'NO BRAKES ONLY SPEED!',
+    'LEGENDARY CLIP MOMENT!',
+  ],
+};
+
+/**
+ * Validates and normalizes Stage 1 Game Director output into a complete, safe GameConcept.
+ * Explicitly selected non-'auto' player filters ALWAYS override model choices.
+ */
+export function validateAndSanitizeGameConcept(
+  raw: unknown,
+  filtersInput?: Partial<GameFilters>,
+): GameConcept {
+  const filters = sanitizeGameFilters(filtersInput);
+  const input = (raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw
+    : {}) as Record<string, unknown>;
+
+  const genre: ConcreteGenre =
+    filters.genre !== 'auto'
+      ? filters.genre
+      : matchEnum<ConcreteGenre>(input.genre, CONCRETE_GENRES, 'endless_runner', GENRE_ALIASES);
+
+  const cameraView: ConcreteCameraView =
+    filters.cameraView !== 'auto'
+      ? filters.cameraView
+      : matchEnum<ConcreteCameraView>(
+          input.cameraView,
+          CONCRETE_CAMERA_VIEWS,
+          DEFAULT_CAMERA_BY_GENRE[genre],
+          CAMERA_ALIASES,
+        );
+
+  const vibe: ConcreteVibeLevel =
+    filters.vibe !== 'auto'
+      ? filters.vibe
+      : matchEnum<ConcreteVibeLevel>(input.vibe, CONCRETE_VIBE_LEVELS, 'silly', VIBE_ALIASES);
+
+  const difficulty: ConcreteDifficultyLevel =
+    filters.difficulty !== 'auto'
+      ? filters.difficulty
+      : matchEnum<ConcreteDifficultyLevel>(
+          input.difficulty,
+          CONCRETE_DIFFICULTY_LEVELS,
+          'normal',
+          DIFFICULTY_ALIASES,
+        );
+
+  const rawArt = (input.artDirection && typeof input.artDirection === 'object'
+    ? input.artDirection
+    : {}) as Record<string, unknown>;
+
+  const graphicsStyle: ConcreteGraphicsStyle =
+    filters.graphicsStyle !== 'auto'
+      ? filters.graphicsStyle
+      : matchEnum<ConcreteGraphicsStyle>(
+          rawArt.graphicsStyle,
+          CONCRETE_GRAPHICS_STYLES,
+          'your_doodle',
+          GRAPHICS_ALIASES,
+        );
+
+  const colorGrading: ColorGradingFilter =
+    filters.colorGrading !== 'auto'
+      ? filters.colorGrading
+      : matchEnum<ColorGradingFilter>(
+          rawArt.colorGrading,
+          COLOR_GRADING_FILTERS,
+          'auto',
+          COLOR_ALIASES,
+        );
+
+  const defaultPalette = DEFAULT_PALETTE_BY_GRADE[colorGrading];
+  const rawPalette = Array.isArray(rawArt.palette) ? rawArt.palette : [];
+  const palette: [string, string, string, string, string] =
+    filters.colorGrading !== 'auto'
+      ? [...defaultPalette]
+      : [
+          sanitizeHexColor(rawPalette[0], defaultPalette[0]),
+          sanitizeHexColor(rawPalette[1], defaultPalette[1]),
+          sanitizeHexColor(rawPalette[2], defaultPalette[2]),
+          sanitizeHexColor(rawPalette[3], defaultPalette[3]),
+          sanitizeHexColor(rawPalette[4], defaultPalette[4]),
+        ];
+
+  const title = sanitizeString(input.title, 'Snap Arcade Rush', 32);
+  const tagline = sanitizeString(
+    input.tagline,
+    'Dodge, collect, and survive as long as you can!',
+    80,
+  );
+  const detectedSubjects = sanitizeStringArray(
+    input.detectedSubjects,
+    ['Captured Hero', 'Scene Obstacle', 'Arcade Arena'],
+    10,
+    48,
+  );
+  const whyThisGame = sanitizeString(
+    input.whyThisGame,
+    `Inspired directly by ${detectedSubjects[0]} from your image.`,
+    180,
+  );
+
+  const rawPlayer = (input.player && typeof input.player === 'object'
+    ? input.player
+    : {}) as Record<string, unknown>;
+  const playerCrop = sanitizeCropBox(rawPlayer.cropBox) ?? { x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+  const player = {
+    name: sanitizeString(rawPlayer.name, detectedSubjects[0] || 'Snap Hero', 36),
+    fromImage: sanitizeString(rawPlayer.fromImage, detectedSubjects[0] || 'Center subject', 60),
+    look: sanitizeString(rawPlayer.look, 'Cutout hero sprite with glowing outline', 120),
+    abilities: sanitizeStringArray(rawPlayer.abilities, ['Quick dodge', 'Turbo combo'], 4, 48),
+    cropBox: playerCrop,
+  };
+
+  const defaultControls = DEFAULT_CONTROLS_BY_GENRE[genre];
+  const rawControls = (input.controls && typeof input.controls === 'object'
+    ? input.controls
+    : {}) as Record<string, unknown>;
+  const controls = {
+    keyboard: sanitizeString(rawControls.keyboard, defaultControls.keyboard, 100),
+    touch: sanitizeString(rawControls.touch, defaultControls.touch, 100),
+    summary: sanitizeString(rawControls.summary, defaultControls.summary, 60),
+  };
+
+  const obstacles = sanitizeEntityList(input.obstacles, [
+    {
+      name: detectedSubjects[1] ? `Rogue ${detectedSubjects[1]}` : 'Hazard Block',
+      fromImage: detectedSubjects[1] || 'Scene background element',
+      behavior: 'Approaches steadily and ends the run on direct impact',
+      spawnRule: 'Spawns in escalating patterns as speed increases',
+      visual: 'High-contrast warning silhouette cut from scene',
+      cropBox: { x: 0.62, y: 0.52, w: 0.28, h: 0.3 },
+    },
+  ]);
+
+  const collectibles = sanitizeEntityList(input.collectibles, [
+    {
+      name: 'Spark Token',
+      fromImage: 'Bright accent from image',
+      behavior: 'Bobs invitingly and awards bonus points + combo charge',
+      spawnRule: 'Spawns in risk/reward arcs along the safe path',
+      visual: 'Glowing spinning arcade star',
+    },
+  ]);
+
+  const powerUps = sanitizeEntityList(input.powerUps, [
+    {
+      name: 'Hyper Shield',
+      fromImage: 'Energy aura',
+      behavior: 'Absorbs one collision and boosts score multiplier briefly',
+      spawnRule: 'Spawns every 12-18 seconds',
+      visual: 'Pulsing neon ring pickup',
+    },
+  ]);
+
+  const enemies = sanitizeEntityList(input.enemies, [], 4);
+
+  const diffPreset = DIFFICULTY_DEFAULTS[difficulty];
+  const rawDiff = (input.difficultyCurve && typeof input.difficultyCurve === 'object'
+    ? input.difficultyCurve
+    : {}) as Record<string, unknown>;
+  const rawMilestones = Array.isArray(rawDiff.milestones) ? rawDiff.milestones : [];
+  const milestones = rawMilestones
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .slice(0, 6)
+    .map((m, idx) => ({
+      atSeconds: Math.round(clamp(Number(m.atSeconds) || idx * 25, 0, 300)),
+      description: sanitizeString(m.description, 'Speed and density increase', 100),
+    }));
+
+  const difficultyCurve = {
+    startSpeed:
+      filters.difficulty !== 'auto'
+        ? diffPreset.startSpeed
+        : Math.round(clamp(Number(rawDiff.startSpeed) || diffPreset.startSpeed, 120, 480)),
+    speedRampPer10s:
+      filters.difficulty !== 'auto'
+        ? diffPreset.speedRampPer10s
+        : Math.round(clamp(Number(rawDiff.speedRampPer10s) || diffPreset.speedRampPer10s, 5, 85)),
+    startSpawnRate:
+      filters.difficulty !== 'auto'
+        ? diffPreset.startSpawnRate
+        : round3(clamp(Number(rawDiff.startSpawnRate) || diffPreset.startSpawnRate, 0.4, 3.0)),
+    maxSpawnRate:
+      filters.difficulty !== 'auto'
+        ? diffPreset.maxSpawnRate
+        : round3(clamp(Number(rawDiff.maxSpawnRate) || diffPreset.maxSpawnRate, 1.0, 6.0)),
+    lives:
+      filters.difficulty !== 'auto'
+        ? diffPreset.lives
+        : Math.round(clamp(Number(rawDiff.lives) || diffPreset.lives, 1, 5)),
+    milestones:
+      milestones.length > 0
+        ? milestones
+        : [
+            { atSeconds: 0, description: 'Warm-up pace with single hazards' },
+            { atSeconds: 20, description: 'Faster spawns and tighter patterns' },
+            { atSeconds: 45, description: 'Double-threat waves and bonus combos' },
+            { atSeconds: 90, description: 'Overdrive survival chaos' },
+          ],
+  };
+
+  const rawScoring = (input.scoring && typeof input.scoring === 'object'
+    ? input.scoring
+    : {}) as Record<string, unknown>;
+  const rawScoreMilestones = Array.isArray(rawScoring.milestones) ? rawScoring.milestones : [];
+  const scoreMilestones = rawScoreMilestones
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .slice(0, 6)
+    .map((m, idx) => ({
+      score: Math.round(clamp(Number(m.score) || (idx + 1) * 500, 50, 100_000)),
+      callout: sanitizeString(m.callout, 'MILESTONE REACHED!', 48),
+    }));
+
+  const scoring = {
+    pointsPerSecond: Math.round(clamp(Number(rawScoring.pointsPerSecond) || 15, 5, 100)),
+    pickupPoints: Math.round(clamp(Number(rawScoring.pickupPoints) || 50, 10, 500)),
+    comboRule: sanitizeString(
+      rawScoring.comboRule,
+      'Consecutive pickups build up to a 4x score multiplier',
+      100,
+    ),
+    milestones:
+      scoreMilestones.length > 0
+        ? scoreMilestones
+        : [
+            { score: 250, callout: 'WARMING UP!' },
+            { score: 1000, callout: 'ARCADE ACE!' },
+            { score: 2500, callout: 'UNSTOPPABLE!' },
+          ],
+  };
+
+  const shakeDefault: ScreenShakeIntensity =
+    vibe === 'full_brainrot'
+      ? 'max'
+      : vibe === 'unhinged'
+        ? 'high'
+        : vibe === 'chill_coherent'
+          ? 'low'
+          : 'medium';
+  const screenShake: ScreenShakeIntensity =
+    filters.vibe !== 'auto'
+      ? shakeDefault
+      : matchEnum<ScreenShakeIntensity>(
+          rawArt.screenShake,
+          ['low', 'medium', 'high', 'max'] as const,
+          shakeDefault,
+        );
+
+  const rawCrops = Array.isArray(rawArt.imageCrops) ? rawArt.imageCrops : [];
+  const imageCrops: ImageCropSpec[] = [];
+  for (let i = 0; i < Math.min(rawCrops.length, 8); i++) {
+    const item = rawCrops[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const src = item as Record<string, unknown>;
+    const box = sanitizeCropBox(src.box ?? src);
+    if (!box) continue;
+    const role = matchEnum<ImageCropSpec['role']>(
+      src.role,
+      ['player', 'obstacle', 'collectible', 'powerUp', 'enemy', 'background'] as const,
+      i === 0 ? 'player' : 'obstacle',
+    );
+    imageCrops.push({
+      id: sanitizeString(src.id, `crop_${i + 1}`, 32).replace(/[^a-zA-Z0-9_-]/g, '_'),
+      role,
+      label: sanitizeString(src.label, role, 40),
+      box,
+    });
+  }
+  if (!imageCrops.some((c) => c.role === 'player')) {
+    imageCrops.unshift({
+      id: 'player_crop',
+      role: 'player',
+      label: player.name,
+      box: playerCrop,
+    });
+  }
+  if (!imageCrops.some((c) => c.role === 'obstacle')) {
+    imageCrops.push({
+      id: 'obstacle_crop',
+      role: 'obstacle',
+      label: obstacles[0].name,
+      box: obstacles[0].cropBox ?? { x: 0.62, y: 0.52, w: 0.28, h: 0.3 },
+    });
+  }
+
+  const artDirection: ArtDirectionSpec = {
+    graphicsStyle,
+    colorGrading,
+    palette,
+    backgroundLayers: sanitizeStringArray(
+      rawArt.backgroundLayers,
+      ['Blurred photo horizon', 'Parallax speed stripes', 'Foreground sparkles'],
+      4,
+      64,
+    ),
+    particles: sanitizeString(rawArt.particles, 'Neon sparks and dust trails', 80),
+    screenShake,
+    imageCrops,
+  };
+
+  const rawAudio = (input.audioVibe && typeof input.audioVibe === 'object'
+    ? input.audioVibe
+    : {}) as Record<string, unknown>;
+  const audioVibe = {
+    music: sanitizeString(rawAudio.music, 'Upbeat chiptune pulse bassline', 90),
+    sfx: sanitizeString(rawAudio.sfx, 'Crisp retro synth jumps, chimes, and crash thumps', 90),
+  };
+
+  let announcerLines = sanitizeStringArray(
+    input.announcerLines,
+    DEFAULT_ANNOUNCER_LINES[vibe],
+    10,
+    72,
+  );
+  if (announcerLines.length < 6) {
+    const extras = DEFAULT_ANNOUNCER_LINES[vibe];
+    for (const line of extras) {
+      if (announcerLines.length >= 6) break;
+      if (!announcerLines.includes(line)) announcerLines.push(line);
+    }
+  }
+
+  const gameOverText = sanitizeString(input.gameOverText, 'WIPEOUT! TAP TO GO AGAIN!', 64);
+
+  const deathLines: Record<string, string> = {};
+  if (input.deathLines && typeof input.deathLines === 'object' && !Array.isArray(input.deathLines)) {
+    for (const [k, v] of Object.entries(input.deathLines as Record<string, unknown>).slice(0, 12)) {
+      if (typeof v === 'string' && v.trim()) {
+        deathLines[k.trim().slice(0, 40)] = v.trim().slice(0, 90);
+      }
+    }
+  }
+  for (const obs of obstacles) {
+    if (!deathLines[obs.name]) {
+      deathLines[obs.name] = `Flattened by ${obs.name}!`;
+    }
+  }
+
+  return {
+    title,
+    tagline,
+    detectedSubjects,
+    genre,
+    cameraView,
+    whyThisGame,
+    player,
+    controls,
+    obstacles,
+    collectibles,
+    powerUps,
+    enemies,
+    difficultyCurve,
+    scoring,
+    artDirection,
+    audioVibe,
+    announcerLines,
+    gameOverText,
+    deathLines,
+    vibe,
+    difficulty,
+  };
+}
+
+export class UnsafeGameHtmlError extends Error {
+  public readonly code = 'UNSAFE_GAME_HTML';
+  public readonly reason: string;
+
+  constructor(reason: string) {
+    super(`Unsafe or invalid game HTML: ${reason}`);
+    this.name = 'UnsafeGameHtmlError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * Strips markdown code fences and stray leading/trailing prose around an HTML document.
+ */
+export function stripHtmlFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  const fenceMatch = trimmed.match(/```(?:html|htm)?\s*([\s\S]*?)```/i);
+  let candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  const docIdx = candidate.search(/<!doctype\s+html/i);
+  const htmlIdx = candidate.search(/<html\b/i);
+  const startIdx = docIdx !== -1 ? docIdx : htmlIdx;
+  if (startIdx > 0) {
+    candidate = candidate.slice(startIdx);
+  }
+  const endMatch = candidate.match(/<\/html\s*>/i);
+  if (endMatch && endMatch.index !== undefined) {
+    candidate = candidate.slice(0, endMatch.index + endMatch[0].length);
+  }
+  return candidate.trim();
+}
+
+const DISALLOWED_HTML_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /<script\b[^>]*\bsrc\s*=/i,
+    reason: 'external <script src="..."> tags are forbidden',
+  },
+  {
+    re: /<(?:img|audio|video|source|iframe|embed|object|track|input)\b[^>]*\bsrc\s*=\s*['"]?\s*(?:https?:|\/\/)/i,
+    reason: 'external network src URLs are forbidden',
+  },
+  {
+    re: /<(?:link|a|area)\b[^>]*\bhref\s*=\s*['"]?\s*(?:https?:|\/\/)/i,
+    reason: 'external network href URLs are forbidden',
+  },
+  {
+    re: /<base\b/i,
+    reason: '<base> tags are forbidden',
+  },
+  {
+    re: /<meta\b[^>]*http-equiv\s*=\s*['"]?refresh['"]?/i,
+    reason: 'meta refresh redirects are forbidden',
+  },
+  {
+    re: /@import\s+(?:url\s*\()?['"]?\s*(?:https?:|\/\/)/i,
+    reason: 'external CSS @import rules are forbidden',
+  },
+  {
+    re: /url\s*\(\s*['"]?\s*(?:https?:|\/\/)/i,
+    reason: 'external CSS url() resources are forbidden',
+  },
+  {
+    re: /\bfetch\s*\(/,
+    reason: 'network fetch() calls are forbidden',
+  },
+  {
+    re: /\bXMLHttpRequest\b/,
+    reason: 'XMLHttpRequest network calls are forbidden',
+  },
+  {
+    re: /\bnew\s+WebSocket\s*\(/,
+    reason: 'WebSocket connections are forbidden',
+  },
+  {
+    re: /\bnew\s+EventSource\s*\(/,
+    reason: 'EventSource connections are forbidden',
+  },
+  {
+    re: /\bnavigator\s*\.\s*sendBeacon\s*\(/,
+    reason: 'navigator.sendBeacon calls are forbidden',
+  },
+  {
+    re: /\bimportScripts\s*\(/,
+    reason: 'importScripts calls are forbidden',
+  },
+];
+
+/**
+ * Strips fences and verifies that generated game HTML is self-contained and has no
+ * external script/src/network URLs. Throws UnsafeGameHtmlError if rejected.
+ */
+export function assertSafeGameHtml(rawHtml: string): string {
+  const html = stripHtmlFences(rawHtml);
+  if (!html || html.length < 80) {
+    throw new UnsafeGameHtmlError('HTML output is empty or too short');
+  }
+  if (!/<script\b/i.test(html)) {
+    throw new UnsafeGameHtmlError('HTML output does not contain an inline <script>');
+  }
+  if (!/<canvas\b/i.test(html) && !/createElement\s*\(\s*['"]canvas['"]\s*\)/i.test(html)) {
+    throw new UnsafeGameHtmlError('HTML output does not contain a <canvas> element');
+  }
+
+  for (const rule of DISALLOWED_HTML_PATTERNS) {
+    if (rule.re.test(html)) {
+      throw new UnsafeGameHtmlError(rule.reason);
+    }
+  }
+
+  return html;
+}
+
+function serializeForInlineScript(value: string): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\//g, '\\u002f')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * Validates game HTML, enforces the strict network-blocking CSP meta tag, and injects
+ * `window.SNAP_IMAGE` plus a host error-forwarding bootstrap BEFORE any game script executes.
+ */
+export function prepareSandboxedGameHtml(rawHtml: string, snapImageDataUrl = ''): string {
+  let html = assertSafeGameHtml(rawHtml);
+
+  const safeImage =
+    typeof snapImageDataUrl === 'string' && VALID_DATA_IMAGE_RE.test(snapImageDataUrl.trim())
+      ? snapImageDataUrl.trim()
+      : '';
+
+  // Remove any model-provided CSP meta tags so only our strict host CSP applies
+  html = html.replace(
+    /<meta\b[^>]*http-equiv\s*=\s*['"]?content-security-policy['"]?[^>]*>/gi,
+    '',
+  );
+
+  const cspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP_POLICY}">`;
+  const bootstrapScript = `<script>(function(){window.SNAP_IMAGE=${serializeForInlineScript(safeImage)};window.addEventListener('error',function(e){try{parent.postMessage({type:'snap:error',message:(e&&e.message)||'Runtime error',stack:e&&e.error&&e.error.stack?String(e.error.stack):''},'*');}catch(_){}});window.addEventListener('unhandledrejection',function(e){try{var r=e&&e.reason;parent.postMessage({type:'snap:error',message:r&&r.message?String(r.message):String(r||'Unhandled rejection'),stack:r&&r.stack?String(r.stack):''},'*');}catch(_){}});})();</script>`;
+  const injectionBlock = `\n${cspMetaTag}\n${bootstrapScript}\n`;
+
+  if (/<head\b[^>]*>/i.test(html)) {
+    return html.replace(/<head\b[^>]*>/i, (match) => `${match}${injectionBlock}`);
+  }
+  if (/<html\b[^>]*>/i.test(html)) {
+    return html.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${injectionBlock}</head>`);
+  }
+  return `<!DOCTYPE html><html><head>${injectionBlock}</head><body>${html}</body></html>`;
 }
