@@ -1,0 +1,170 @@
+export const GAME_ROLES = [
+  'platform',
+  'trampoline',
+  'hazard',
+  'portal',
+  'collectible',
+  'moving_platform',
+] as const;
+
+export type GameRole = (typeof GAME_ROLES)[number];
+
+export const FILTER_MODES = ['original', 'neon_blueprint', 'arcade_dim'] as const;
+export type FilterMode = (typeof FILTER_MODES)[number];
+
+export const WEATHER_TYPES = ['none', 'neon_rain', 'snow', 'embers', 'matrix'] as const;
+export type WeatherType = (typeof WEATHER_TYPES)[number];
+
+export const ENEMY_TYPES = ['chaser', 'patrol', 'turret'] as const;
+export type EnemyType = (typeof ENEMY_TYPES)[number];
+
+export interface LevelPalette {
+  accent: string;
+  glow: string;
+  backgroundTint: string;
+}
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export interface LevelGoal extends Point2D {
+  label: string;
+}
+
+export interface LevelObject {
+  id: string;
+  realLabel: string;
+  gameRole: GameRole;
+  gameTagline: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  shootsLasers?: boolean;
+  moving?: boolean;
+  bouncyMultiplier?: number;
+  dissolveOnTouch?: boolean;
+}
+
+export interface LevelBlueprint {
+  themeName: string;
+  palette: LevelPalette;
+  spawn: Point2D;
+  goal: LevelGoal;
+  objects: LevelObject[];
+  latencyMs: number;
+  model?: string;
+  source?: 'claude' | 'sample' | 'mock';
+}
+
+export interface GameRules {
+  gravity: number;
+  jumpForce: number;
+  moveSpeed: number;
+  friction: number;
+  bounciness: number;
+  maxJumps: number;
+  playerScale: number;
+  timeScale: number;
+  floorIsLava: boolean;
+  lowGravityFloat: boolean;
+}
+
+export interface VisualFX {
+  weather: WeatherType;
+  filterMode: FilterMode;
+  glowIntensity: number;
+  screenTint: string;
+}
+
+export interface ObjectMutation {
+  id?: string;
+  realLabel?: string;
+  gameRole?: GameRole;
+  shootsLasers?: boolean;
+  moving?: boolean;
+  bouncyMultiplier?: number;
+  dissolveOnTouch?: boolean;
+}
+
+export interface EnemySpawn {
+  type: EnemyType;
+  speed: number;
+  count: number;
+}
+
+export interface AnalyzeSceneRequest {
+  imageDataUrl: string;
+  sceneHint?: string;
+}
+
+export interface CompactObjectSummary {
+  id: string;
+  realLabel: string;
+  gameRole: GameRole;
+}
+
+export interface MutateRulesRequest {
+  phrase: string;
+  gameRules: GameRules;
+  objects: CompactObjectSummary[];
+}
+
+export interface MutationResponse {
+  ignored: boolean;
+  resetAll?: boolean;
+  rulesPatch?: Partial<GameRules>;
+  visualFX?: Partial<VisualFX>;
+  objectMutations?: ObjectMutation[];
+  spawnEnemies?: EnemySpawn[];
+  announcerLine?: string;
+  latencyMs: number;
+  model?: string;
+  source?: 'claude' | 'mock';
+}
+
+export interface ApiErrorResponse {
+  error: string;
+  code: string;
+  details?: string;
+}
+
+export interface HealthResponse {
+  status: 'ok';
+  claudeConfigured: boolean;
+  visionModel: string;
+  mutationModel: string;
+  mockMode: boolean;
+}
+
+export const DEFAULT_GAME_RULES: GameRules = {
+  gravity: 1650,
+  jumpForce: 640,
+  moveSpeed: 340,
+  friction: 0.82,
+  bounciness: 1.55,
+  maxJumps: 2,
+  playerScale: 1.0,
+  timeScale: 1.0,
+  floorIsLava: false,
+  lowGravityFloat: false,
+};
+
+export const DEFAULT_VISUAL_FX: VisualFX = {
+  weather: 'none',
+  filterMode: 'arcade_dim',
+  glowIntensity: 1.0,
+  screenTint: 'none',
+};
+
+export const ROLE_DEFAULT_COLORS: Record<GameRole, string> = {
+  platform: '#22d3ee',
+  trampoline: '#34d399',
+  hazard: '#fb7185',
+  portal: '#c084fc',
+  collectible: '#fbbf24',
+  moving_platform: '#60a5fa',
+};
