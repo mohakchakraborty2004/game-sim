@@ -181,10 +181,13 @@ export function PlayStage({ imageDataUrl, blueprint, sceneName, onBack }: PlaySt
     void voice.triggerManualPhrase(phrase);
   };
 
+  const surfaceCount = blueprint.surfaces?.length ?? 0;
+  const subjectPrefix = blueprint.subject ? `${blueprint.subject} · ` : '';
+  const surfaceSuffix = surfaceCount > 0 ? ` · ${surfaceCount} surfaces` : '';
   const visionBadgeText =
     blueprint.source === 'sample'
       ? `Sample Blueprint · ${blueprint.objects.length} objects mapped`
-      : `Claude Vision · ${(blueprint.latencyMs / 1000).toFixed(1)}s · ${blueprint.objects.length} objects mapped`;
+      : `${subjectPrefix}Claude Vision · ${(blueprint.latencyMs / 1000).toFixed(1)}s · ${blueprint.objects.length} objects mapped${surfaceSuffix}`;
 
   return (
     <div className="mx-auto max-w-7xl px-3 pb-10 pt-2 sm:px-5">

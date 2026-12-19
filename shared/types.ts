@@ -18,6 +18,18 @@ export type WeatherType = (typeof WEATHER_TYPES)[number];
 export const ENEMY_TYPES = ['chaser', 'patrol', 'turret'] as const;
 export type EnemyType = (typeof ENEMY_TYPES)[number];
 
+export const CAPTURE_MODES = ['doodle', 'webcam', 'upload', 'sample'] as const;
+export type CaptureMode = (typeof CAPTURE_MODES)[number];
+
+export const GEOMETRY_MODES = ['doodle', 'photo', 'boxes'] as const;
+export type GeometryMode = (typeof GEOMETRY_MODES)[number];
+
+export const SURFACE_SOURCES = ['stroke', 'contour', 'object', 'helper'] as const;
+export type SurfaceSource = (typeof SURFACE_SOURCES)[number];
+
+export const SURFACE_KINDS = ['solid', 'trampoline', 'hazard'] as const;
+export type SurfaceKind = (typeof SURFACE_KINDS)[number];
+
 export interface LevelPalette {
   accent: string;
   glow: string;
@@ -27,6 +39,29 @@ export interface LevelPalette {
 export interface Point2D {
   x: number;
   y: number;
+}
+
+export interface DoodleStroke {
+  id: string;
+  points: Point2D[];
+  color: string;
+  /** Normalized stroke thickness relative to world height (e.g. 14/540 ≈ 0.026). */
+  width: number;
+  role?: GameRole;
+}
+
+export interface SurfaceSegment {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  /** Normalized collider thickness relative to world height (e.g. 0.015..0.045). */
+  thickness: number;
+  color: string;
+  source: SurfaceSource;
+  kind: SurfaceKind;
+  strokeId?: string;
 }
 
 export interface LevelGoal extends Point2D {
@@ -43,6 +78,8 @@ export interface LevelObject {
   w: number;
   h: number;
   color: string;
+  anchoredPart?: string;
+  isHelper?: boolean;
   shootsLasers?: boolean;
   moving?: boolean;
   bouncyMultiplier?: number;
@@ -51,10 +88,14 @@ export interface LevelObject {
 
 export interface LevelBlueprint {
   themeName: string;
+  subject?: string;
   palette: LevelPalette;
   spawn: Point2D;
   goal: LevelGoal;
   objects: LevelObject[];
+  strokes?: DoodleStroke[];
+  surfaces?: SurfaceSegment[];
+  geometryMode?: GeometryMode;
   latencyMs: number;
   model?: string;
   source?: 'claude' | 'sample' | 'mock';
@@ -104,6 +145,8 @@ export interface ImageBase64Object {
 export interface AnalyzeSceneRequest {
   image: string | ImageBase64Object;
   sceneHint?: string;
+  strokes?: DoodleStroke[];
+  captureMode?: CaptureMode;
 }
 
 export interface CompactObjectSummary {

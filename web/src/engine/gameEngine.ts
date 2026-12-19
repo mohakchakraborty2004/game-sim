@@ -2,13 +2,16 @@ import {
   DEFAULT_GAME_RULES,
   DEFAULT_VISUAL_FX,
   ROLE_DEFAULT_COLORS,
+  type DoodleStroke,
   type EnemyType,
   type GameRules,
   type LevelBlueprint,
   type LevelObject,
   type MutationResponse,
+  type SurfaceSegment,
   type VisualFX,
 } from '../../../shared/types';
+import { closestPointOnSegment, strokesToSurfaces } from '../../../shared/geometry';
 import { clamp } from '../../../shared/guardrails';
 import { ArcadeSoundEngine } from './sound';
 
@@ -134,6 +137,8 @@ export class SnapPlayEngine {
   public rules: GameRules;
   public visualFX: VisualFX;
   public objects: RuntimeObject[] = [];
+  public strokes: DoodleStroke[] = [];
+  public surfaces: SurfaceSegment[] = [];
   public enemies: RuntimeEnemy[] = [];
   public lasers: LaserBolt[] = [];
   public particles: Particle[] = [];
@@ -209,6 +214,15 @@ export class SnapPlayEngine {
   }
 
   private rebuildObjectsFromBlueprint(): void {
+    this.strokes = this.blueprint.strokes ? structuredClone(this.blueprint.strokes) : [];
+    if (this.blueprint.surfaces && this.blueprint.surfaces.length > 0) {
+      this.surfaces = structuredClone(this.blueprint.surfaces);
+    } else if (this.strokes.length > 0) {
+      this.surfaces = strokesToSurfaces(this.strokes);
+    } else {
+      this.surfaces = [];
+    }
+
     this.objects = this.blueprint.objects.map((obj, idx) => ({
       ...obj,
       baseX: obj.x,
@@ -620,6 +634,7 @@ export class SnapPlayEngine {
       p.coyoteTimer = Math.max(0, p.coyoteTimer - dt);
     }
 
+    let jumpedThisFrame = false;
     if (p.jumpBufferTimer > 0) {
       const canGroundJump = p.coyoteTimer > 0;
       const canAirJump = !canGroundJump && p.jumpsRemaining > 0;
@@ -629,6 +644,7 @@ export class SnapPlayEngine {
         p.grounded = false;
         p.coyoteTimer = 0;
         p.jumpBufferTimer = 0;
+        jumpedThisFrame = true;
         p.jumpsRemaining = canGroundJump
           ? Math.max(0, this.rules.maxJumps - 1)
           : Math.max(0, p.jumpsRemaining - 1);
@@ -776,6 +792,12 @@ export class SnapPlayEngine {
       }
     }
 
+    // Thick-line / sloped surface collision (drawn doodle strokes, photo contours, reachability helpers)
+    if (this.surfaces.length > 0) {
+      const hitHazard = this.resolveSurfaceCollisions(dt, pw, ph, prevBottom, wasGrounded, jumpedThisFrame);
+      if (hitHazard) return;
+    }
+
     // Floor boundary (safe floor OR bubbling lava floor!)
     const floorY = this.rules.floorIsLava ? this.worldH - 22 : this.worldH - 6;
     if (p.y + ph * 0.5 >= floorY) {
@@ -824,6 +846,133 @@ export class SnapPlayEngine {
       t.alpha = Math.max(0, t.alpha - dt * 2.4);
     }
     p.trail = p.trail.filter((t) => t.alpha > 0.03);
+  }
+
+  /**
+   * Resolves thick-line & sloped surface collisions against drawn doodle strokes,
+   * extracted photo contours, and reachability helpers.
+   * Returns true if the player hit a hazard surface and respawned.
+   */
+  private resolveSurfaceCollisions(
+    dt: number,
+    pw: number,
+    ph: number,
+    prevBottom: number,
+    wasGrounded: boolean,
+    jumpedThisFrame: boolean,
+  ): boolean {
+    const p = this.player;
+    const W = this.worldW;
+    const H = this.worldH;
+
+    // 1. Check hazard strokes first
+    if (p.invulnTimer <= 0) {
+      for (const seg of this.surfaces) {
+        if (seg.kind !== 'hazard') continue;
+        const ax = seg.x1 * W;
+        const ay = seg.y1 * H;
+        const bx = seg.x2 * W;
+        const by = seg.y2 * H;
+        const halfThick = Math.max(4, seg.thickness * H * 0.5);
+        const hit = closestPointOnSegment(p.x, p.y, ax, ay, bx, by);
+        const threshold = halfThick + Math.min(pw, ph) * 0.34;
+        if (hit.distSq < threshold * threshold) {
+          this.resetPlayerPosition(true);
+          return true;
+        }
+      }
+    }
+
+    // 2. Solid & trampoline thick-line surfaces (walkable slopes + jump-through from below)
+    if (p.vy < 0) return false;
+
+    const curBottom = p.y + ph * 0.5;
+    const horizSpeedStep = Math.abs(p.vx * dt);
+    const maxStepUp = wasGrounded ? Math.max(22, horizSpeedStep * 2.6 + 12) : 14;
+    const maxSnapDown = Math.max(16, horizSpeedStep * 2.4 + 8);
+
+    let bestTouching: { surfaceTopY: number; seg: SurfaceSegment } | null = null;
+    let bestSnapDown: { surfaceTopY: number; seg: SurfaceSegment } | null = null;
+
+    for (const seg of this.surfaces) {
+      if (seg.kind === 'hazard') continue;
+
+      const x1 = seg.x1 * W;
+      const y1 = seg.y1 * H;
+      const x2 = seg.x2 * W;
+      const y2 = seg.y2 * H;
+      const halfThick = Math.max(4, seg.thickness * H * 0.5);
+
+      const lx = x1 <= x2 ? x1 : x2;
+      const ly = x1 <= x2 ? y1 : y2;
+      const rx = x1 <= x2 ? x2 : x1;
+      const ry = x1 <= x2 ? y2 : y1;
+
+      const dx = rx - lx;
+      const dy = ry - ly;
+      const isNearlyVertical = dx < 1 || Math.abs(dy) / dx > 2.4;
+
+      let surfaceTopY: number;
+      if (isNearlyVertical) {
+        // Steep/vertical stroke: landable on its top rounded cap
+        const topX = ly <= ry ? lx : rx;
+        const topY = Math.min(ly, ry);
+        if (Math.abs(p.x - topX) > halfThick + pw * 0.36) continue;
+        surfaceTopY = topY - halfThick;
+      } else {
+        const pad = halfThick + pw * 0.3;
+        if (p.x < lx - pad || p.x > rx + pad) continue;
+        const t = clamp((p.x - lx) / dx, 0, 1);
+        const centerY = ly + t * dy;
+        surfaceTopY = centerY - halfThick;
+      }
+
+      const wasAbove = prevBottom <= surfaceTopY + maxStepUp;
+      if (!wasAbove) continue;
+
+      const isTouching = curBottom >= surfaceTopY;
+      if (isTouching) {
+        // If already grounded on a higher object platform, only take a strictly higher surface
+        if (p.grounded && surfaceTopY >= curBottom - 1) continue;
+        if (!bestTouching || surfaceTopY < bestTouching.surfaceTopY) {
+          bestTouching = { surfaceTopY, seg };
+        }
+      } else if (
+        wasGrounded &&
+        !jumpedThisFrame &&
+        !p.grounded &&
+        surfaceTopY - curBottom <= maxSnapDown
+      ) {
+        if (!bestSnapDown || surfaceTopY < bestSnapDown.surfaceTopY) {
+          bestSnapDown = { surfaceTopY, seg };
+        }
+      }
+    }
+
+    const chosen = bestTouching ?? bestSnapDown;
+    if (!chosen) return false;
+
+    p.y = chosen.surfaceTopY - ph * 0.5;
+    if (chosen.seg.kind === 'trampoline') {
+      p.vy = -this.rules.jumpForce * clamp(this.rules.bounciness, 1.35, 2.8);
+      p.grounded = false;
+      p.jumpsRemaining = this.rules.maxJumps;
+      p.scaleX = 0.68;
+      p.scaleY = 1.42;
+      this.sound.playBoing();
+      this.triggerShake(0.12, 4);
+      this.spawnBurst(p.x, chosen.surfaceTopY, '#34d399', 16, 200);
+    } else {
+      if (!wasGrounded && p.vy > 180) {
+        p.scaleX = 1.28;
+        p.scaleY = 0.74;
+        this.spawnBurst(p.x, chosen.surfaceTopY, chosen.seg.color, 6, 80);
+      }
+      p.vy = 0;
+      p.grounded = true;
+    }
+
+    return false;
   }
 
   private updateEnemies(dt: number): void {

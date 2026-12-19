@@ -1,3 +1,4 @@
+import type { DoodleStroke, SurfaceSegment } from '../../../shared/types';
 import type { RuntimeObject, SnapPlayEngine } from './gameEngine';
 
 export interface RenderOptions {
@@ -43,30 +44,31 @@ export function renderGameFrame(
     ctx.translate((Math.random() - 0.5) * intensity * 2, (Math.random() - 0.5) * intensity * 2);
   }
 
-  // 1. Background image + stylization filter
-  ctx.fillStyle = '#070a14';
+  const isDoodleGeometry =
+    engine.blueprint.geometryMode === 'doodle' &&
+    (engine.strokes.length > 0 || engine.surfaces.some((s) => s.source === 'stroke'));
+
+  // 1. Background + stylization filter
+  ctx.fillStyle = isDoodleGeometry && visualFX.filterMode === 'original' ? '#0f172a' : '#070a14';
   ctx.fillRect(0, 0, W, H);
 
-  if (options.bgImage && options.bgImage.complete && options.bgImage.naturalWidth > 0) {
-    ctx.save();
+  if (isDoodleGeometry) {
+    // Render crisp drafting/arcade backdrop so drawn strokes shine as the playable world itself
     if (visualFX.filterMode === 'neon_blueprint') {
-      ctx.filter = 'saturate(0.3) contrast(1.25) brightness(0.65)';
-    } else if (visualFX.filterMode === 'arcade_dim') {
-      ctx.filter = 'saturate(0.88) contrast(1.08) brightness(0.58)';
+      ctx.fillStyle = '#071a38';
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.16)';
+    } else if (visualFX.filterMode === 'original') {
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)';
     } else {
-      ctx.filter = 'none';
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.45, H * 0.1, W * 0.5, H * 0.5, W * 0.72);
+      grad.addColorStop(0, 'rgba(15, 23, 42, 0.92)');
+      grad.addColorStop(1, 'rgba(4, 7, 16, 1)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
     }
-    ctx.drawImage(options.bgImage, 0, 0, W, H);
-    ctx.restore();
-  }
 
-  // Stylization overlay layer
-  if (visualFX.filterMode === 'neon_blueprint') {
-    ctx.fillStyle = 'rgba(7, 26, 56, 0.55)';
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle blueprint grid
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
     ctx.lineWidth = 1;
     const step = 32;
     ctx.beginPath();
@@ -79,20 +81,54 @@ export function renderGameFrame(
       ctx.lineTo(W, gy);
     }
     ctx.stroke();
-  } else if (visualFX.filterMode === 'arcade_dim') {
-    const grad = ctx.createRadialGradient(W * 0.5, H * 0.45, H * 0.15, W * 0.5, H * 0.5, W * 0.72);
-    grad.addColorStop(0, 'rgba(6, 10, 24, 0.12)');
-    grad.addColorStop(1, 'rgba(4, 7, 16, 0.62)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
-  } else {
-    // Original photo: very subtle bottom & edge vignette so labels stay readable
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, 'rgba(5, 8, 18, 0.16)');
-    grad.addColorStop(0.5, 'rgba(5, 8, 18, 0.04)');
-    grad.addColorStop(1, 'rgba(5, 8, 18, 0.28)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+  } else if (options.bgImage && options.bgImage.complete && options.bgImage.naturalWidth > 0) {
+    ctx.save();
+    if (visualFX.filterMode === 'neon_blueprint') {
+      ctx.filter = 'saturate(0.3) contrast(1.25) brightness(0.65)';
+    } else if (visualFX.filterMode === 'arcade_dim') {
+      ctx.filter = 'saturate(0.88) contrast(1.08) brightness(0.58)';
+    } else {
+      ctx.filter = 'none';
+    }
+    ctx.drawImage(options.bgImage, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  // Stylization overlay layer (for photo / sample modes)
+  if (!isDoodleGeometry) {
+    if (visualFX.filterMode === 'neon_blueprint') {
+      ctx.fillStyle = 'rgba(7, 26, 56, 0.55)';
+      ctx.fillRect(0, 0, W, H);
+
+      // Subtle blueprint grid
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.lineWidth = 1;
+      const step = 32;
+      ctx.beginPath();
+      for (let gx = 0; gx < W; gx += step) {
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, H);
+      }
+      for (let gy = 0; gy < H; gy += step) {
+        ctx.moveTo(0, gy);
+        ctx.lineTo(W, gy);
+      }
+      ctx.stroke();
+    } else if (visualFX.filterMode === 'arcade_dim') {
+      const grad = ctx.createRadialGradient(W * 0.5, H * 0.45, H * 0.15, W * 0.5, H * 0.5, W * 0.72);
+      grad.addColorStop(0, 'rgba(6, 10, 24, 0.12)');
+      grad.addColorStop(1, 'rgba(4, 7, 16, 0.62)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      // Original photo: very subtle bottom & edge vignette so labels stay readable
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, 'rgba(5, 8, 18, 0.16)');
+      grad.addColorStop(0.5, 'rgba(5, 8, 18, 0.04)');
+      grad.addColorStop(1, 'rgba(5, 8, 18, 0.28)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+    }
   }
 
   if (visualFX.screenTint && visualFX.screenTint !== 'none') {
@@ -103,13 +139,25 @@ export function renderGameFrame(
   // 2. Weather layer (behind entities)
   renderWeather(ctx, engine);
 
+  // 2.5 Drawn doodle strokes & extracted photo contour geometry (glowing playable world!)
+  if (isDoodleGeometry && engine.strokes.length > 0) {
+    renderDoodleStrokes(ctx, engine, engine.strokes, glow);
+    // Also render any non-stroke surfaces (e.g. reachability helper ledges if needed)
+    const extraSurfaces = engine.surfaces.filter((s) => s.source !== 'stroke');
+    if (extraSurfaces.length > 0) {
+      renderSurfaceSegments(ctx, engine, extraSurfaces, glow);
+    }
+  } else if (engine.surfaces.length > 0) {
+    renderSurfaceSegments(ctx, engine, engine.surfaces, glow);
+  }
+
   // 3. Spawn & Goal Beacons
   renderSpawnBeacon(ctx, engine);
   renderGoalBeacon(ctx, engine);
 
-  // 4. Mapped photo objects with glowing arcade overlays
+  // 4. Mapped objects with glowing arcade overlays
   for (const obj of engine.objects) {
-    renderObject(ctx, engine, obj, glow, options.showLabels);
+    renderObject(ctx, engine, obj, glow, options.showLabels, isDoodleGeometry);
   }
 
   // 5. Lava floor if active
@@ -239,12 +287,170 @@ function renderGoalBeacon(ctx: CanvasRenderingContext2D, engine: SnapPlayEngine)
   ctx.restore();
 }
 
+function traceStrokePath(
+  ctx: CanvasRenderingContext2D,
+  pts: DoodleStroke['points'],
+  W: number,
+  H: number,
+): void {
+  ctx.beginPath();
+  if (pts.length === 1) {
+    const px = pts[0].x * W;
+    const py = pts[0].y * H;
+    ctx.moveTo(px - 10, py);
+    ctx.lineTo(px + 10, py);
+    return;
+  }
+  ctx.moveTo(pts[0].x * W, pts[0].y * H);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(pts[i].x * W, pts[i].y * H);
+  }
+}
+
+function renderDoodleStrokes(
+  ctx: CanvasRenderingContext2D,
+  engine: SnapPlayEngine,
+  strokes: DoodleStroke[],
+  glow: number,
+): void {
+  const { worldW: W, worldH: H, visualFX } = engine;
+  const isBlueprint = visualFX.filterMode === 'neon_blueprint';
+
+  for (const stroke of strokes) {
+    if (stroke.points.length === 0) continue;
+    const thick = Math.max(8, stroke.width * H);
+    const pulse =
+      stroke.role === 'hazard'
+        ? 0.8 + Math.sin(engine.time * 8) * 0.2
+        : stroke.role === 'trampoline'
+          ? 0.85 + Math.sin(engine.time * 5) * 0.15
+          : 1;
+    const strokeColor = isBlueprint && stroke.role !== 'hazard' ? '#38bdf8' : stroke.color;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Outer neon bloom
+    traceStrokePath(ctx, stroke.points, W, H);
+    ctx.strokeStyle = strokeColor;
+    ctx.globalAlpha = 0.28 * pulse;
+    ctx.lineWidth = thick + 10;
+    ctx.shadowColor = strokeColor;
+    ctx.shadowBlur = 22 * glow * pulse;
+    ctx.stroke();
+
+    // Solid glowing neon stroke body
+    traceStrokePath(ctx, stroke.points, W, H);
+    ctx.globalAlpha = 0.96;
+    ctx.lineWidth = thick;
+    ctx.shadowBlur = 12 * glow;
+    ctx.stroke();
+
+    // Bright inner core highlight so walkable geometry pops cleanly
+    traceStrokePath(ctx, stroke.points, W, H);
+    ctx.globalAlpha = stroke.role === 'hazard' ? 0.65 : 0.58;
+    ctx.strokeStyle = stroke.role === 'hazard' ? '#ffe4e6' : '#f0f9ff';
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = Math.max(2, thick * 0.26);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+}
+
+function renderSurfaceSegments(
+  ctx: CanvasRenderingContext2D,
+  engine: SnapPlayEngine,
+  surfaces: SurfaceSegment[],
+  glow: number,
+): void {
+  const { worldW: W, worldH: H } = engine;
+
+  for (const seg of surfaces) {
+    const x1 = seg.x1 * W;
+    const y1 = seg.y1 * H;
+    const x2 = seg.x2 * W;
+    const y2 = seg.y2 * H;
+    const thick = Math.max(6, seg.thickness * H);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (seg.source === 'helper') {
+      // Subtle translucent holographic stepping ledge (only shown when reachability fallback triggered)
+      ctx.setLineDash([7, 5]);
+      ctx.strokeStyle = seg.color;
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = Math.max(5, thick * 0.75);
+      ctx.shadowColor = seg.color;
+      ctx.shadowBlur = 10 * glow;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (seg.source === 'contour') {
+      // Extracted photo contour surface: crisp glowing neon ledge hugging real photo edges
+      ctx.strokeStyle = seg.color;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = thick + 6;
+      ctx.shadowColor = seg.color;
+      ctx.shadowBlur = 14 * glow;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = Math.max(4, thick * 0.65);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 0.78;
+      ctx.strokeStyle = '#e0f2fe';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1 - 1.5);
+      ctx.lineTo(x2, y2 - 1.5);
+      ctx.stroke();
+    } else {
+      // Fallback stroke segment rendering
+      ctx.strokeStyle = seg.color;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = thick;
+      ctx.shadowColor = seg.color;
+      ctx.shadowBlur = 14 * glow;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.globalAlpha = 0.55;
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = Math.max(2, thick * 0.25);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+}
+
 function renderObject(
   ctx: CanvasRenderingContext2D,
   engine: SnapPlayEngine,
   obj: RuntimeObject,
   glow: number,
   showLabels: boolean,
+  isDoodleGeometry = false,
 ): void {
   if (obj.dissolveState === 'gone') return;
   if (obj.gameRole === 'collectible' && obj.collected) return;
@@ -358,6 +564,22 @@ function renderObject(
     ctx.moveTo(cx - 8, cy + 3);
     ctx.lineTo(cx, cy - 5);
     ctx.lineTo(cx + 8, cy + 3);
+    ctx.stroke();
+  } else if (isDoodleGeometry && obj.gameRole === 'platform' && !obj.moving) {
+    // In doodle mode, drawn strokes already provide the glowing solid geometry;
+    // render named platform parts as subtle holographic brackets so they don't cover the drawing.
+    const corner = Math.min(12, ow * 0.22, oh * 0.4);
+    ctx.strokeStyle = obj.pulseFlash > 0 ? '#f472b6' : color;
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    // Top-left & top-right subtle highlight brackets
+    ctx.moveTo(ox, oy + corner);
+    ctx.lineTo(ox, oy);
+    ctx.lineTo(ox + corner, oy);
+    ctx.moveTo(ox + ow - corner, oy);
+    ctx.lineTo(ox + ow, oy);
+    ctx.lineTo(ox + ow, oy + corner);
     ctx.stroke();
   } else {
     // Platform & Moving Platform

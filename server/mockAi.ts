@@ -1,19 +1,186 @@
 import type {
   CompactObjectSummary,
+  DoodleStroke,
   GameRules,
   LevelObject,
   ObjectMutation,
+  Point2D,
 } from '../shared/types.js';
 import { ROLE_DEFAULT_COLORS } from '../shared/types.js';
+import { strokesToSurfaces } from '../shared/geometry.js';
 
 const FILLER_PATTERNS: RegExp[] = [
   /^(whoa|woah|wow|nice|cool|awesome|sick|sweet|oh|ooh|ahh|aha|haha|hehe|lol|lmao|oops|uh|um|hmm|hey|yo|wait|hold on|wait a second|oh no|let'?s go|lets go|no way|bro|dude|okay|ok|alright|good|great|yeah|yes|yep|nah|nope|what|huh|damn|dang|shoot|whoa nice|oh man|so close|almost|got it|yay|woo|woohoo)[!.,?\s]*$/i,
 ];
 
 const COMMAND_KEYWORDS =
-  /(gravity|float|moon|space|lava|floor|laser|turret|shoot|fire|spawn|enemy|enemies|chaser|patrol|reset|normal|default|rain|snow|ember|matrix|neon|blueprint|dim|original|fast|speed|turbo|slow|bullet|time|big|giant|huge|tiny|small|mini|jump|bounce|bouncy|trampoline|spring|ice|icy|slippery|friction|hazard|spike|portal|moving|move|dissolve|break|crumble|platform|glow|dark|red|blue|purple|green|tint|mug|cup|book|lamp|keyboard|plant|desk|laptop|can|monitor|vinyl|tape|doodle|everything|all)/i;
+  /(gravity|float|moon|space|lava|floor|laser|turret|shoot|fire|spawn|enemy|enemies|chaser|patrol|reset|normal|default|rain|snow|ember|matrix|neon|blueprint|dim|original|fast|speed|turbo|slow|bullet|time|big|giant|huge|tiny|small|mini|jump|bounce|bouncy|trampoline|spring|ice|icy|slippery|friction|hazard|spike|portal|moving|move|dissolve|break|crumble|platform|glow|dark|red|blue|purple|green|tint|mug|cup|book|lamp|keyboard|plant|desk|laptop|can|monitor|vinyl|tape|doodle|wheel|bumper|roof|truck|everything|all)/i;
 
-export function buildMockSceneBlueprint(sceneHint?: string): Record<string, unknown> {
+function clamp01(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function buildStrokeAnchoredMockBlueprint(
+  strokes: DoodleStroke[],
+  sceneHint?: string,
+): Record<string, unknown> {
+  const surfaces = strokesToSurfaces(strokes);
+  const walkablePoints: Point2D[] = [];
+  const loopCenters: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+  for (const s of strokes) {
+    if (s.points.length === 0) continue;
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    let len = 0;
+    for (let i = 0; i < s.points.length; i++) {
+      const p = s.points[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+      if (i > 0) len += Math.hypot(p.x - s.points[i - 1].x, p.y - s.points[i - 1].y);
+      if (s.role !== 'hazard') walkablePoints.push(p);
+    }
+    const endDist = Math.hypot(
+      s.points[s.points.length - 1].x - s.points[0].x,
+      s.points[s.points.length - 1].y - s.points[0].y,
+    );
+    if (s.points.length >= 6 && len > 0.08 && endDist < Math.max(0.06, len * 0.22)) {
+      loopCenters.push({
+        x: (minX + maxX) * 0.5,
+        y: (minY + maxY) * 0.5,
+        w: clamp01(maxX - minX, 0.08, 0.16),
+        h: clamp01(maxY - minY, 0.055, 0.12),
+      });
+    }
+  }
+
+  const sortedByX = [...walkablePoints].sort((a, b) => a.x - b.x || b.y - a.y);
+  const leftmost = sortedByX[0] ?? { x: 0.14, y: 0.72 };
+  const spawn = {
+    x: clamp01(leftmost.x + 0.02, 0.06, 0.9),
+    y: clamp01(leftmost.y - 0.08, 0.1, 0.84),
+  };
+
+  const farHighCandidates = walkablePoints
+    .filter((pt) => Math.hypot(pt.x - spawn.x, pt.y - spawn.y) >= 0.25)
+    .sort((a, b) => a.y - b.y || b.x - a.x);
+  const highest = farHighCandidates[0] ?? sortedByX[sortedByX.length - 1] ?? { x: 0.82, y: 0.28 };
+  const goal = {
+    x: clamp01(highest.x, 0.08, 0.92),
+    y: clamp01(highest.y - 0.085, 0.1, 0.78),
+    label: 'Summit Beacon',
+  };
+
+  const hintLower = (sceneHint || '').toLowerCase();
+  const isTruckHint = hintLower.includes('truck') || hintLower.includes('car') || loopCenters.length >= 2;
+  const subject = isTruckHint ? 'a hand-drawn vehicle' : 'a hand-drawn sketch';
+  const themeName = isTruckHint ? 'Turbo Sketch Climb' : 'Living Ink World';
+
+  const objects: Array<Omit<LevelObject, 'color'>> = [];
+
+  // Anchor trampolines on detected closed loops (e.g., wheels) or a mid-lower stroke point
+  if (loopCenters.length > 0) {
+    loopCenters.slice(0, 2).forEach((loop, idx) => {
+      objects.push({
+        id: `doodle_loop_bounce_${idx + 1}`,
+        realLabel: isTruckHint ? (idx === 0 ? 'Front Wheel' : 'Rear Wheel') : `Sketch Wheel ${idx + 1}`,
+        gameRole: 'trampoline',
+        gameTagline: isTruckHint
+          ? `${idx === 0 ? 'Front' : 'Rear'} Wheel → Turbo Bounce Tire`
+          : `Drawn Loop ${idx + 1} → Spring Trampoline`,
+        anchoredPart: isTruckHint ? (idx === 0 ? 'front wheel' : 'rear wheel') : 'drawn loop',
+        x: clamp01(loop.x - loop.w * 0.5, 0.03, 0.97 - loop.w),
+        y: clamp01(loop.y - loop.h * 0.5, 0.08, 0.92 - loop.h),
+        w: loop.w,
+        h: loop.h,
+        bouncyMultiplier: 1.75,
+      });
+    });
+  } else if (surfaces.length > 0) {
+    const midPt = sortedByX[Math.floor(sortedByX.length * 0.35)] ?? { x: 0.35, y: 0.68 };
+    objects.push({
+      id: 'doodle_stroke_bounce',
+      realLabel: 'Sketch Spring',
+      gameRole: 'trampoline',
+      gameTagline: 'Sketch Spring → Boost Pad',
+      anchoredPart: 'mid-left stroke',
+      x: clamp01(midPt.x - 0.055, 0.04, 0.86),
+      y: clamp01(midPt.y - 0.045, 0.1, 0.85),
+      w: 0.11,
+      h: 0.055,
+      bouncyMultiplier: 1.7,
+    });
+  }
+
+  // Place 3 collectibles along the drawn stroke path
+  const collectibleFractions = [0.28, 0.56, 0.78];
+  collectibleFractions.forEach((frac, idx) => {
+    const pt = sortedByX[Math.min(sortedByX.length - 1, Math.floor(sortedByX.length * frac))];
+    if (!pt) return;
+    objects.push({
+      id: `doodle_spark_${idx + 1}`,
+      realLabel: isTruckHint ? `Nitro Spark ${idx + 1}` : `Ink Orb ${idx + 1}`,
+      gameRole: 'collectible',
+      gameTagline: isTruckHint ? `Chassis Spark → Nitro Orb` : `Ink Path → Bonus Orb`,
+      anchoredPart: 'drawn contour',
+      x: clamp01(pt.x - 0.028, 0.03, 0.91),
+      y: clamp01(pt.y - 0.1, 0.08, 0.84),
+      w: 0.055,
+      h: 0.07,
+    });
+  });
+
+  // Place a hazard anchored to a far/lower stroke away from spawn & goal
+  const hazardCandidate = [...sortedByX]
+    .reverse()
+    .find(
+      (pt) =>
+        Math.hypot(pt.x - spawn.x, pt.y - spawn.y) > 0.22 &&
+        Math.hypot(pt.x - goal.x, pt.y - goal.y) > 0.2,
+    );
+  if (hazardCandidate) {
+    objects.push({
+      id: 'doodle_edge_hazard',
+      realLabel: isTruckHint ? 'Rear Bumper' : 'Spiky Ink Edge',
+      gameRole: 'hazard',
+      gameTagline: isTruckHint ? 'Rear Bumper → Exhaust Hazard' : 'Ink Edge → Danger Zone',
+      anchoredPart: isTruckHint ? 'rear bumper' : 'lower edge',
+      x: clamp01(hazardCandidate.x - 0.045, 0.04, 0.87),
+      y: clamp01(hazardCandidate.y - 0.045, 0.12, 0.86),
+      w: 0.09,
+      h: 0.05,
+    });
+  }
+
+  return {
+    subject,
+    themeName,
+    palette: {
+      accent: '#22d3ee',
+      glow: '#c084fc',
+      backgroundTint: 'rgba(8, 12, 28, 0.35)',
+    },
+    spawn,
+    goal,
+    objects: objects.map((obj) => ({
+      ...obj,
+      color: ROLE_DEFAULT_COLORS[obj.gameRole],
+    })),
+  };
+}
+
+export function buildMockSceneBlueprint(
+  sceneHint?: string,
+  strokes?: DoodleStroke[],
+): Record<string, unknown> {
+  if (strokes && strokes.length > 0) {
+    return buildStrokeAnchoredMockBlueprint(strokes, sceneHint);
+  }
+
   const hint = (sceneHint || '').toLowerCase();
   const isDoodle = hint.includes('doodle') || hint.includes('draw');
 
@@ -148,6 +315,7 @@ export function buildMockSceneBlueprint(sceneHint?: string): Record<string, unkn
       ];
 
   return {
+    subject: isDoodle ? 'a sketchbook obstacle course' : 'a studio desk with keyboard, mug, books, cactus, and lamp',
     themeName: isDoodle ? 'Sketchbook Arcade' : 'Midnight Studio Desk',
     palette: {
       accent: '#22d3ee',
