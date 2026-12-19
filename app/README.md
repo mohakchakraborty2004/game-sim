@@ -54,7 +54,7 @@ Set `EXPO_PUBLIC_API_URL` in `app/.env` based on where you run the app:
 | **Android Emulator** | `http://10.0.2.2:8787` |
 | **Physical iOS / Android device** | `http://<YOUR_COMPUTER_LAN_IP>:8787` (e.g. `http://192.168.1.42:8787`) |
 
-> **Physical device tip:** Both your phone and the computer running `server/` must be on the same Wi-Fi network. Find your LAN IP with `ipconfig getifaddr en0` (macOS) or `hostname -I` (Linux) and set `EXPO_PUBLIC_API_URL=http://<LAN_IP>:8787`.
+> **Physical device tip:** Both your phone and the computer running `server/` must be on the same Wi-Fi network. Find your LAN IP with `ipconfig getifaddr en0` (macOS) or `hostname -I` (Linux) and set `EXPO_PUBLIC_API_URL=http://<LAN_IP>:8787`. In release Android builds where cleartext HTTP is blocked by default, point `EXPO_PUBLIC_API_URL` at an HTTPS URL (or enable cleartext LAN traffic in your Android dev/network security config).
 
 ### 3. Run the app
 

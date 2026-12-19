@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Platform,
   StyleSheet,
   Text,
   View,
@@ -10,10 +11,16 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import type { HealthResponse, LevelBlueprint } from './src/core/types';
 import { CaptureScreen } from './src/components/CaptureScreen';
 import { PlayScreen } from './src/components/PlayScreen';
-import { analyzeScene, fetchHealth, getApiBaseUrl } from './src/services/api';
+import {
+  analyzeScene,
+  fetchHealth,
+  getApiBaseUrl,
+  isApiUrlConfigured,
+} from './src/services/api';
 
 export default function App() {
   const apiBaseUrl = getApiBaseUrl();
+  const missingNativeApiUrl = Platform.OS !== 'web' && !isApiUrlConfigured();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthOffline, setHealthOffline] = useState(false);
 
@@ -25,6 +32,11 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    if (missingNativeApiUrl) {
+      console.warn(
+        `[Snap & Play] EXPO_PUBLIC_API_URL is not set; defaulting to ${apiBaseUrl}, which will not reach your host machine from a physical device or Android emulator.`
+      );
+    }
     const controller = new AbortController();
     fetchHealth(apiBaseUrl, controller.signal)
       .then((h) => {
@@ -41,7 +53,7 @@ export default function App() {
       controller.abort();
       abortRef.current?.abort();
     };
-  }, [apiBaseUrl]);
+  }, [apiBaseUrl, missingNativeApiUrl]);
 
   const handleImageReady = async (dataUrl: string, sceneHint?: string) => {
     abortRef.current?.abort();
@@ -117,7 +129,17 @@ export default function App() {
             </View>
           </View>
 
-          {healthOffline && !blueprint && (
+          {missingNativeApiUrl && !blueprint && (
+            <View style={styles.warnBox}>
+              <Text style={styles.warnText}>
+                EXPO_PUBLIC_API_URL is unset (defaulting to {apiBaseUrl}). On a physical device set
+                it to your computer&apos;s LAN IP (or http://10.0.2.2:8787 on Android emulator, or an
+                HTTPS tunnel if Android blocks cleartext HTTP).
+              </Text>
+            </View>
+          )}
+
+          {healthOffline && !missingNativeApiUrl && !blueprint && (
             <View style={styles.warnBox}>
               <Text style={styles.warnText}>
                 Could not reach shared server at {apiBaseUrl}. Start the backend (or set

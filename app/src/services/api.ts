@@ -6,12 +6,19 @@ import type {
   MutateRulesResponse,
 } from '../core/types';
 
+export const DEFAULT_LOCAL_API_URL = 'http://localhost:8787';
+
+export function isApiUrlConfigured(): boolean {
+  const envUrl = process.env.EXPO_PUBLIC_API_URL;
+  return typeof envUrl === 'string' && envUrl.trim().length > 0;
+}
+
 export function getApiBaseUrl(): string {
   const envUrl = process.env.EXPO_PUBLIC_API_URL;
   if (typeof envUrl === 'string' && envUrl.trim().length > 0) {
     return envUrl.trim().replace(/\/+$/, '');
   }
-  return 'http://localhost:8787';
+  return DEFAULT_LOCAL_API_URL;
 }
 
 export class ApiClientError extends Error {
