@@ -1,27 +1,32 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const apiPort = Number(process.env.PORT) || 8787;
+const repoRoot = path.resolve(__dirname, '..');
 
-export default defineConfig({
-  root: __dirname,
-  plugins: [react(), tailwindcss()],
-  server: {
-    host: 'localhost',
-    port: 5173,
-    proxy: {
-      '/api': {
-        target: `http://localhost:${apiPort}`,
-        changeOrigin: true,
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, repoRoot, '');
+  const apiPort = Number(process.env.PORT || env.PORT) || 8787;
+
+  return {
+    root: __dirname,
+    plugins: [react(), tailwindcss()],
+    server: {
+      host: 'localhost',
+      port: 5173,
+      proxy: {
+        '/api': {
+          target: `http://localhost:${apiPort}`,
+          changeOrigin: true,
+        },
       },
     },
-  },
-  build: {
-    outDir: path.resolve(__dirname, 'dist'),
-    emptyOutDir: true,
-  },
+    build: {
+      outDir: path.resolve(__dirname, 'dist'),
+      emptyOutDir: true,
+    },
+  };
 });
