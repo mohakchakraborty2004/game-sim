@@ -9,12 +9,22 @@ import type {
 export class ApiClientError extends Error {
   public status: number;
   public code: string;
+  public upstreamStatus?: number;
+  public model?: string;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    upstreamStatus?: number,
+    model?: string,
+  ) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
+    this.upstreamStatus = upstreamStatus;
+    this.model = model;
   }
 }
 
@@ -26,6 +36,8 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
       err?.error || `Request failed with status ${response.status}`,
       response.status,
       err?.code || 'HTTP_ERROR',
+      err?.upstreamStatus,
+      err?.model,
     );
   }
   if (!data) {
@@ -66,19 +78,23 @@ export async function mutateRulesApi(
   return parseJsonOrThrow<MutationResponse>(res);
 }
 
+const CLIENT_MAX_LONG_EDGE = 1568;
+const CLIENT_TARGET_MAX_BASE64_CHARS = 6_000_000; // ~4.5MB binary, safely under Anthropic's 5MB cap
+
 /**
- * Normalizes any photo or SVG data URL into a clean JPEG/PNG data URL <= maxWidth px
- * for fast Claude Vision uploads.
+ * Downscales any photo or SVG data URL so its long edge is <= 1568px
+ * and its encoded size stays strictly < 5MB before uploading to Claude Vision.
  */
 export function normalizeImageToDataUrl(
   sourceDataUrl: string,
-  maxWidth = 1280,
+  maxLongEdge = CLIENT_MAX_LONG_EDGE,
   outputMime: 'image/jpeg' | 'image/png' = 'image/jpeg',
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const ratio = img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1;
+      const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+      const ratio = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
       const w = Math.max(1, Math.round(img.naturalWidth * ratio));
       const h = Math.max(1, Math.round(img.naturalHeight * ratio));
       const canvas = document.createElement('canvas');
@@ -89,10 +105,16 @@ export function normalizeImageToDataUrl(
         reject(new Error('Could not initialize 2D canvas for image conversion'));
         return;
       }
-      ctx.fillStyle = '#0f172a';
+      ctx.fillStyle = '#070a14';
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      resolve(canvas.toDataURL(outputMime, 0.88));
+
+      const qualities = [0.86, 0.74, 0.6, 0.48];
+      let dataUrl = canvas.toDataURL(outputMime, qualities[0]);
+      for (let i = 1; i < qualities.length && dataUrl.length > CLIENT_TARGET_MAX_BASE64_CHARS; i++) {
+        dataUrl = canvas.toDataURL('image/jpeg', qualities[i]);
+      }
+      resolve(dataUrl);
     };
     img.onerror = () => reject(new Error('Failed to load image for conversion'));
     img.src = sourceDataUrl;

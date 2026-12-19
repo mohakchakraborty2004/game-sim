@@ -22,6 +22,12 @@ import {
   type AiProviders,
   type SupportedImageMediaType,
 } from './aiClients.js';
+import {
+  CLAUDE_MAX_IMAGE_BYTES,
+  ImageTooLargeError,
+  InvalidImageError,
+  prepareImageForClaude,
+} from './imageOptimize.js';
 import { buildMockMutation, buildMockSceneBlueprint } from './mockAi.js';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -33,8 +39,8 @@ const SUPPORTED_MEDIA_TYPES = new Set([
   'image/gif',
 ]);
 const BASE64_BODY_RE = /^[A-Za-z0-9+/=\s]+$/;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // Anthropic per-image decoded limit (5MB)
-const MAX_BASE64_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4; // ~6.99M base64 chars
+const MAX_RAW_UPLOAD_BYTES = 16 * 1024 * 1024; // Allow up to 16MB raw upload before server-side downscaling to <5MB
+const MAX_RAW_BASE64_LENGTH = Math.ceil((MAX_RAW_UPLOAD_BYTES * 4) / 3) + 4;
 
 export interface RateLimitConfig {
   windowMs?: number;
@@ -107,38 +113,178 @@ function estimateDecodedBase64Bytes(base64: string): number {
   return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
 }
 
+function redactSecrets(text: string): string {
+  return text.replace(/sk-ant-[A-Za-z0-9_-]+/gi, '[REDACTED_KEY]');
+}
+
+interface UpstreamErrorMeta {
+  name?: string;
+  status?: number;
+  code?: string;
+  message?: string;
+  requestID?: string;
+  error?: {
+    type?: string;
+    error?: { type?: string; message?: string };
+    message?: string;
+  };
+}
+
 function sendUpstreamError(
   res: Response,
   routeLabel: string,
   code: string,
-  genericMessage: string,
+  model: string,
+  kind: 'vision' | 'mutation',
   error: unknown,
 ) {
-  const err = error as Error & { status?: number; code?: string };
-  if (err?.code === 'MISSING_ANTHROPIC_KEY') {
+  const err = (error && typeof error === 'object' ? error : {}) as UpstreamErrorMeta;
+  if (err.code === 'MISSING_ANTHROPIC_KEY') {
     return sendApiError(
       res,
       503,
       'MISSING_ANTHROPIC_KEY',
-      'Server is missing ANTHROPIC_API_KEY configuration.',
+      'Server is missing ANTHROPIC_API_KEY configuration. Add ANTHROPIC_API_KEY to .env or enable MOCK_APIS=1.',
+      { model },
     );
   }
 
-  console.error(`[${routeLabel}] Upstream Claude API error:`, {
-    name: err?.name,
-    status: err?.status,
-    code: err?.code,
-    message: err?.message,
-  });
+  const rawMsg = redactSecrets(
+    String(
+      err.error?.error?.message || err.error?.message || err.message || 'Unknown upstream error',
+    ),
+  );
+  const upstreamType = err.error?.error?.type || err.error?.type || err.name;
+  const upstreamStatus = typeof err.status === 'number' ? err.status : undefined;
 
-  const upstreamStatus = typeof err?.status === 'number' ? err.status : 0;
-  const httpStatus =
-    upstreamStatus === 429 || upstreamStatus === 503 || upstreamStatus === 529 ? 503 : 502;
-  return sendApiError(res, httpStatus, code, genericMessage);
+  // Clear, actionable server-side console log (with any API key redacted)
+  console.error(
+    `[${routeLabel}] Claude API error (model=${model}, status=${upstreamStatus ?? 'n/a'}, type=${upstreamType ?? 'unknown'}${err.requestID ? `, request_id=${err.requestID}` : ''}): ${rawMsg}`,
+  );
+
+  if (err.code === 'INVALID_MODEL_OUTPUT') {
+    return sendApiError(
+      res,
+      502,
+      code,
+      kind === 'vision'
+        ? `Claude model "${model}" returned an invalid blueprint payload.`
+        : `Claude model "${model}" returned an invalid rule mutation payload.`,
+      { model },
+    );
+  }
+
+  const lowerMsg = rawMsg.toLowerCase();
+  const envVarName = kind === 'vision' ? 'CLAUDE_VISION_MODEL' : 'CLAUDE_MUTATION_MODEL';
+
+  if (upstreamStatus === 401) {
+    return sendApiError(
+      res,
+      502,
+      code,
+      'Anthropic API key is invalid or unauthorized (upstream 401). Check ANTHROPIC_API_KEY in .env.',
+      { upstreamStatus: 401, model },
+    );
+  }
+  if (upstreamStatus === 403) {
+    return sendApiError(
+      res,
+      502,
+      code,
+      'Anthropic API key does not have permission for this request (upstream 403).',
+      { upstreamStatus: 403, model },
+    );
+  }
+  if (upstreamStatus === 404 || upstreamType === 'not_found_error') {
+    return sendApiError(
+      res,
+      502,
+      code,
+      `Claude model "${model}" was not found (upstream ${upstreamStatus ?? 404}). Update ${envVarName} in .env.`,
+      { upstreamStatus: upstreamStatus ?? 404, model },
+    );
+  }
+  if (upstreamStatus === 400) {
+    let clientMessage = `Anthropic rejected the request (upstream 400) for model "${model}".`;
+    if (lowerMsg.includes('credit balance') || lowerMsg.includes('billing')) {
+      clientMessage =
+        'Anthropic API credit balance is too low (upstream 400). Check your Anthropic billing settings.';
+    } else if (
+      /image\s+(exceeds|is too large|too large|data|could not be processed)|could not process image|invalid image|unsupported image|media_type|base64.*invalid|dimensions.*exceed|5\s*mb/i.test(
+        rawMsg,
+      )
+    ) {
+      clientMessage =
+        'Image was rejected by Claude Vision as too large or unsupported (upstream 400). Try a smaller photo or JPEG/PNG.';
+    }
+    return sendApiError(res, 502, code, clientMessage, { upstreamStatus: 400, model });
+  }
+  if (upstreamStatus === 413) {
+    return sendApiError(
+      res,
+      413,
+      'IMAGE_TOO_LARGE',
+      'Image payload exceeded Anthropic maximum request size (upstream 413).',
+      { upstreamStatus: 413, model },
+    );
+  }
+  if (upstreamStatus === 429) {
+    return sendApiError(
+      res,
+      503,
+      code,
+      'Anthropic API rate limit exceeded (upstream 429). Please wait a moment and try again.',
+      { upstreamStatus: 429, model },
+    );
+  }
+  if (upstreamStatus === 503 || upstreamStatus === 529) {
+    return sendApiError(
+      res,
+      503,
+      code,
+      `Anthropic API is temporarily overloaded (upstream ${upstreamStatus}). Please retry shortly.`,
+      { upstreamStatus, model },
+    );
+  }
+  if (
+    upstreamType === 'APIConnectionError' ||
+    upstreamType === 'APIConnectionTimeoutError' ||
+    /\b(econnrefused|enotfound|etimedout|econnreset)\b|fetch failed/i.test(rawMsg)
+  ) {
+    return sendApiError(
+      res,
+      503,
+      code,
+      'Could not reach the Anthropic API (network or timeout error). Check server internet access.',
+      { ...(upstreamStatus ? { upstreamStatus } : {}), model },
+    );
+  }
+
+  return sendApiError(
+    res,
+    502,
+    code,
+    upstreamStatus
+      ? `Upstream Claude API error (upstream ${upstreamStatus}) for model "${model}". Check server logs for details.`
+      : `Claude ${kind === 'vision' ? 'Vision' : 'Mutator'} request failed for model "${model}". Check server logs for details.`,
+    { ...(upstreamStatus ? { upstreamStatus } : {}), model },
+  );
 }
 
-function sendApiError(res: Response, status: number, code: string, error: string, details?: string) {
-  const payload: ApiErrorResponse = { error, code, ...(details ? { details } : {}) };
+function sendApiError(
+  res: Response,
+  status: number,
+  code: string,
+  error: string,
+  extra?: { upstreamStatus?: number; model?: string; details?: string },
+) {
+  const payload: ApiErrorResponse = {
+    error,
+    code,
+    ...(extra?.upstreamStatus !== undefined ? { upstreamStatus: extra.upstreamStatus } : {}),
+    ...(extra?.model ? { model: extra.model } : {}),
+    ...(extra?.details ? { details: extra.details } : {}),
+  };
   res.status(status).json(payload);
 }
 
@@ -243,12 +389,15 @@ function parseAnalyzeImageInput(body: Record<string, unknown>): ParseImageResult
       error: 'Image payload is too small or empty.',
     };
   }
-  if (imageBase64.length > MAX_BASE64_LENGTH || estimateDecodedBase64Bytes(imageBase64) > MAX_IMAGE_BYTES) {
+  if (
+    imageBase64.length > MAX_RAW_BASE64_LENGTH ||
+    estimateDecodedBase64Bytes(imageBase64) > MAX_RAW_UPLOAD_BYTES
+  ) {
     return {
       ok: false,
       status: 413,
       code: 'IMAGE_TOO_LARGE',
-      error: "Image exceeds Anthropic's 5MB per-image size limit.",
+      error: 'Raw image upload exceeds maximum allowed size (16MB).',
     };
   }
 
@@ -389,15 +538,19 @@ export function createApp(options: CreateAppOptions = {}) {
     allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Secret'],
   };
 
+  const analyzeJsonParser = express.json({ limit: '24mb' });
+  const defaultJsonParser = express.json({ limit: '100kb' });
+
   app.use(cors(corsOptions));
-  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    const configured = mockApis || providers.isClaudeConfigured();
+    const anthropicKeySet = liveProviders.isClaudeConfigured();
+    const configured = mockApis || anthropicKeySet;
     const visionModel = providers.getVisionModel();
     const mutationModel = providers.getMutationModel();
     const payload: HealthResponse = {
       status: 'ok',
+      anthropicKeySet,
       claudeConfigured: configured,
       mockApis,
       visionModel,
@@ -410,7 +563,11 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(payload);
   });
 
-  app.post('/api/analyze-scene', ...analyzeGuard, async (req: Request, res: Response) => {
+  app.post(
+    '/api/analyze-scene',
+    ...analyzeGuard,
+    analyzeJsonParser,
+    async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
@@ -426,26 +583,58 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const startedAt = performance.now();
     try {
+      let imageBase64 = parsed.data.imageBase64;
+      let mimeType = parsed.data.mimeType;
+
+      if (mockApis) {
+        // Skip sharp CPU work in MOCK_APIS mode while still guarding against oversized payloads
+        if (estimateDecodedBase64Bytes(imageBase64) > CLAUDE_MAX_IMAGE_BYTES) {
+          throw new ImageTooLargeError(
+            "Image exceeds Anthropic's 5MB per-image size limit.",
+          );
+        }
+      } else {
+        const prepared = await prepareImageForClaude(imageBase64, mimeType);
+        imageBase64 = prepared.imageBase64;
+        mimeType = prepared.mimeType;
+        if (prepared.resized) {
+          console.log(
+            `[POST /api/analyze-scene] Auto-downscaled image ${(prepared.originalBytes / (1024 * 1024)).toFixed(2)}MB -> ${(prepared.finalBytes / (1024 * 1024)).toFixed(2)}MB (${prepared.width ?? '?'}x${prepared.height ?? '?'}, ${prepared.mimeType})`,
+          );
+        }
+      }
+
       const { raw, model, source } = await providers.analyzeScene({
-        imageBase64: parsed.data.imageBase64,
-        mimeType: parsed.data.mimeType,
+        imageBase64,
+        mimeType,
         sceneHint,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
       const blueprint = enforceLevelGuardrails(raw, latencyMs, source, model);
       return res.json(blueprint);
     } catch (error) {
+      if (error instanceof ImageTooLargeError) {
+        return sendApiError(res, 413, error.code, error.message);
+      }
+      if (error instanceof InvalidImageError) {
+        return sendApiError(res, 400, error.code, error.message);
+      }
       return sendUpstreamError(
         res,
         'POST /api/analyze-scene',
         'CLAUDE_VISION_FAILED',
-        'Scene analysis service is temporarily unavailable. Please try again.',
+        providers.getVisionModel(),
+        'vision',
         error,
       );
     }
   });
 
-  app.post('/api/mutate-rules', ...mutateGuard, async (req: Request, res: Response) => {
+  app.post(
+    '/api/mutate-rules',
+    ...mutateGuard,
+    defaultJsonParser,
+    async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
@@ -504,7 +693,8 @@ export function createApp(options: CreateAppOptions = {}) {
         res,
         'POST /api/mutate-rules',
         'CLAUDE_MUTATION_FAILED',
-        'Rule mutation service is temporarily unavailable. Please try again.',
+        providers.getMutationModel(),
+        'mutation',
         error,
       );
     }

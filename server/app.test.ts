@@ -1,5 +1,6 @@
 // @vitest-environment node
 import type Anthropic from '@anthropic-ai/sdk';
+import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { createApp, isAllowedCorsOrigin, mergeGameRulesForValidation } from './app';
@@ -9,6 +10,7 @@ import {
   DEFAULT_CLAUDE_VISION_MODEL,
   extractStructuredClaudePayload,
 } from './aiClients';
+import { CLAUDE_MAX_IMAGE_BYTES, CLAUDE_MAX_LONG_EDGE, prepareImageForClaude } from './imageOptimize';
 import { DEFAULT_GAME_RULES } from '../shared/types';
 import { boxesOverlap, enforceLevelGuardrails, sanitizeMutationResponse } from '../shared/guardrails';
 
@@ -143,6 +145,7 @@ describe('Express Shared API routes (Claude API)', () => {
 
     expect(res.headers['access-control-allow-origin']).toBe('http://192.168.1.25:8081');
     expect(res.body.status).toBe('ok');
+    expect(typeof res.body.anthropicKeySet).toBe('boolean');
     expect(res.body.claudeConfigured).toBe(true);
     expect(res.body.mockApis).toBe(true);
     expect(res.body.visionModel).toBe(DEFAULT_CLAUDE_VISION_MODEL);
@@ -151,6 +154,19 @@ describe('Express Shared API routes (Claude API)', () => {
       vision: { id: DEFAULT_CLAUDE_VISION_MODEL, configured: true },
       mutation: { id: DEFAULT_CLAUDE_MUTATION_MODEL, configured: true },
     });
+  });
+
+  it('GET /api/health accurately reports anthropicKeySet=false when key is missing even under mockApis', async () => {
+    const mockNoKeyApp = createApp({
+      mockApis: true,
+      serveStatic: false,
+      providers: createLiveAiProviders({}),
+    });
+    const res = await request(mockNoKeyApp).get('/api/health').expect(200);
+    expect(res.body.anthropicKeySet).toBe(false);
+    expect(res.body.mockApis).toBe(true);
+    expect(res.body.visionModel).toBe(DEFAULT_CLAUDE_VISION_MODEL);
+    expect(res.body.mutationModel).toBe(DEFAULT_CLAUDE_MUTATION_MODEL);
   });
 
   describe('POST /api/analyze-scene', () => {
@@ -415,18 +431,156 @@ describe('Express Shared API routes (Claude API)', () => {
         .send({ image: SAMPLE_PNG_DATA_URL })
         .expect(502);
       expect(r1.body.code).toBe('CLAUDE_VISION_FAILED');
+      expect(r1.body.upstreamStatus).toBe(401);
+      expect(r1.body.error).toMatch(/invalid or unauthorized/i);
       expect(r1.body.error).not.toContain('sk-ant-leaked-secret');
-      expect(r1.body.error).not.toContain('401');
 
       const r2 = await request(failingAuthApp)
         .post('/api/mutate-rules')
         .send({ phrase: 'zero gravity', gameRules: DEFAULT_GAME_RULES, objects: SAMPLE_OBJECTS })
         .expect(503);
       expect(r2.body.code).toBe('CLAUDE_MUTATION_FAILED');
+      expect(r2.body.upstreamStatus).toBe(529);
       expect(r2.body.error).not.toContain('internal cluster');
 
       expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+      // Verify server logs redacted the leaked key
+      expect(String(consoleErrorSpy.mock.calls[0]?.[0])).toContain('[REDACTED_KEY]');
+      expect(String(consoleErrorSpy.mock.calls[0]?.[0])).not.toContain('sk-ant-leaked-secret');
       consoleErrorSpy.mockRestore();
+    });
+
+    it('returns safe specific diagnostics for 404 model not found, 400 credit/image errors, 429 rate limits, and invalid blueprint output', async () => {
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const makeErrorApp = (err: Error & { status?: number; code?: string }) =>
+        createApp({
+          mockApis: false,
+          serveStatic: false,
+          providers: {
+            isClaudeConfigured: () => true,
+            getVisionModel: () => 'claude-sonnet-5-5',
+            getMutationModel: () => 'claude-haiku-5-5',
+            analyzeScene: async () => {
+              throw err;
+            },
+            mutateRules: async () => {
+              throw err;
+            },
+          },
+        });
+
+      const notFoundErr = Object.assign(new Error('not_found_error: model: claude-sonnet-5-5'), {
+        status: 404,
+      });
+      const r404 = await request(makeErrorApp(notFoundErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(r404.body.upstreamStatus).toBe(404);
+      expect(r404.body.model).toBe('claude-sonnet-5-5');
+      expect(r404.body.error).toMatch(/was not found.*CLAUDE_VISION_MODEL/i);
+
+      const creditErr = Object.assign(
+        new Error('Your credit balance is too low to access the Anthropic API.'),
+        { status: 400 },
+      );
+      const rCredit = await request(makeErrorApp(creditErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(rCredit.body.upstreamStatus).toBe(400);
+      expect(rCredit.body.error).toMatch(/credit balance is too low/i);
+
+      const imgErr = Object.assign(new Error('image exceeds 5 MB maximum'), { status: 400 });
+      const rImg = await request(makeErrorApp(imgErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(rImg.body.upstreamStatus).toBe(400);
+      expect(rImg.body.error).toMatch(/too large or unsupported/i);
+
+      const rateErr = Object.assign(new Error('rate_limit_error'), { status: 429 });
+      const r429 = await request(makeErrorApp(rateErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(503);
+      expect(r429.body.upstreamStatus).toBe(429);
+      expect(r429.body.error).toMatch(/rate limit exceeded/i);
+
+      const invalidOutErr = Object.assign(new Error('Claude returned non-JSON text'), {
+        code: 'INVALID_MODEL_OUTPUT',
+      });
+      const rInvalid = await request(makeErrorApp(invalidOutErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(rInvalid.body.error).toMatch(/invalid blueprint payload/i);
+
+      consoleErrorSpy.mockRestore();
+    });
+
+    it('auto-downscales large artwork images to <=1568px long edge and <5MB before sending to Claude Vision', async () => {
+      // Generate a real 2400x1800 dark artwork PNG buffer
+      const largeDarkPng = await sharp({
+        create: {
+          width: 2400,
+          height: 1800,
+          channels: 3,
+          background: { r: 12, g: 16, b: 28 },
+        },
+      })
+        .png()
+        .toBuffer();
+
+      const prepared = await prepareImageForClaude(largeDarkPng.toString('base64'), 'image/png');
+      expect(prepared.resized).toBe(true);
+      expect(prepared.mimeType).toBe('image/jpeg');
+      expect(Math.max(prepared.width || 0, prepared.height || 0)).toBeLessThanOrEqual(
+        CLAUDE_MAX_LONG_EDGE,
+      );
+      expect(prepared.finalBytes).toBeLessThan(CLAUDE_MAX_IMAGE_BYTES);
+
+      // Verify POST /api/analyze-scene passes the downscaled image to the provider
+      let providerReceivedMime = '';
+      let providerReceivedWidth = 0;
+      let providerReceivedHeight = 0;
+      const resizeCheckApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        providers: {
+          isClaudeConfigured: () => true,
+          getVisionModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getMutationModel: () => DEFAULT_CLAUDE_MUTATION_MODEL,
+          analyzeScene: async ({ imageBase64, mimeType }) => {
+            providerReceivedMime = mimeType;
+            const meta = await sharp(Buffer.from(imageBase64, 'base64')).metadata();
+            providerReceivedWidth = meta.width || 0;
+            providerReceivedHeight = meta.height || 0;
+            return {
+              raw: { themeName: 'Dark Artwork Stage', objects: [] },
+              model: DEFAULT_CLAUDE_VISION_MODEL,
+              source: 'claude',
+            };
+          },
+          mutateRules: async () => ({
+            raw: { ignored: true },
+            model: DEFAULT_CLAUDE_MUTATION_MODEL,
+            source: 'claude',
+          }),
+        },
+      });
+
+      const res = await request(resizeCheckApp)
+        .post('/api/analyze-scene')
+        .send({ image: { mediaType: 'image/png', base64: largeDarkPng.toString('base64') } })
+        .expect(200);
+
+      expect(res.body.themeName).toBe('Dark Artwork Stage');
+      expect(providerReceivedMime).toBe('image/jpeg');
+      expect(Math.max(providerReceivedWidth, providerReceivedHeight)).toBeLessThanOrEqual(1568);
+      expect(providerReceivedWidth).toBe(1568);
+      expect(providerReceivedHeight).toBe(1176);
     });
 
     it('rejects images larger than Anthropic 5MB decoded limit with 413 IMAGE_TOO_LARGE', async () => {

@@ -15,7 +15,7 @@ This Express TypeScript server (`server/`) is the **shared backend** consumed by
   - Any RFC 1918 LAN IPv4 origin (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `169.254.x.x`) and `.local`/`.lan` hostnames
   - Mobile schemes (`exp://`, `capacitor://`, `ionic://`)
   - Native HTTP clients without an `Origin` header
-- **JSON payload limit:** `10mb` (enforces Anthropic's **5MB decoded binary** per-image cap, ~6.99M base64 chars)
+- **JSON payload limit:** `24mb` raw upload (server automatically downscales/re-encodes images with `sharp` to **≤ 1568px long edge** and **< 5MB** JPEG before sending to Claude Vision)
 
 ## Environment Variables
 
@@ -43,6 +43,7 @@ Returns server readiness, active model IDs, and whether mock mode is enabled.
 ```json
 {
   "status": "ok",
+  "anthropicKeySet": true,
   "claudeConfigured": true,
   "mockApis": false,
   "visionModel": "claude-sonnet-5-5",
@@ -210,10 +211,14 @@ All `4xx` / `5xx` responses return typed JSON:
 
 ```json
 {
-  "error": "Human-readable error description",
-  "code": "MISSING_IMAGE"
+  "error": "Claude model \"claude-sonnet-5-5\" was not found (upstream 404). Update CLAUDE_VISION_MODEL in .env.",
+  "code": "CLAUDE_VISION_FAILED",
+  "upstreamStatus": 404,
+  "model": "claude-sonnet-5-5"
 }
 ```
+
+Upstream Anthropic errors are mapped to `502` or `503` (never leaking raw API keys) with a safe, specific diagnostic message plus `upstreamStatus` and `model`, while the full redacted upstream error is logged to the server console.
 
 Common error codes:
 - `400`: `INVALID_BODY`, `INVALID_JSON`, `MISSING_IMAGE`, `INVALID_IMAGE_FORMAT`, `INVALID_IMAGE_OBJECT`, `UNSUPPORTED_MEDIA_TYPE`, `INVALID_BASE64`, `EMPTY_IMAGE`, `MISSING_PHRASE`, `PHRASE_TOO_LONG`, `INVALID_GAME_RULES`, `INVALID_OBJECTS`

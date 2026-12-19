@@ -123,6 +123,7 @@ describe('End-to-end Snap & Play flow and resource cleanup', () => {
         return new Response(
           JSON.stringify({
             status: 'ok',
+            anthropicKeySet: true,
             claudeConfigured: true,
             mockApis: true,
             visionModel: 'claude-sonnet-5-5',
