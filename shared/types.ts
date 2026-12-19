@@ -134,11 +134,14 @@ export interface MutationResponse {
 export interface ApiErrorResponse {
   error: string;
   code: string;
+  upstreamStatus?: number;
+  model?: string;
   details?: string;
 }
 
 export interface HealthResponse {
   status: 'ok';
+  anthropicKeySet: boolean;
   claudeConfigured: boolean;
   mockApis: boolean;
   visionModel: string;

@@ -226,13 +226,23 @@ Omit sections/fields that aren't changing. When the player names a scene object 
  * to stripping markdown fences from any text block.
  */
 export function extractStructuredClaudePayload(message: Anthropic.Message, expectedToolName: string): unknown {
+  const wrapInvalidOutput = (reason: string): never => {
+    const err = new Error(reason);
+    (err as Error & { code?: string }).code = 'INVALID_MODEL_OUTPUT';
+    throw err;
+  };
+
   const toolBlock = message.content.find(
     (block): block is Anthropic.ToolUseBlock =>
       block.type === 'tool_use' && block.name === expectedToolName,
   );
   if (toolBlock) {
     if (typeof toolBlock.input === 'string') {
-      return extractJsonFromText(toolBlock.input);
+      try {
+        return extractJsonFromText(toolBlock.input);
+      } catch (e) {
+        wrapInvalidOutput(`Failed to parse tool_use JSON string: ${(e as Error).message}`);
+      }
     }
     return toolBlock.input;
   }
@@ -242,7 +252,11 @@ export function extractStructuredClaudePayload(message: Anthropic.Message, expec
   );
   if (anyToolBlock) {
     if (typeof anyToolBlock.input === 'string') {
-      return extractJsonFromText(anyToolBlock.input);
+      try {
+        return extractJsonFromText(anyToolBlock.input);
+      } catch (e) {
+        wrapInvalidOutput(`Failed to parse fallback tool_use JSON: ${(e as Error).message}`);
+      }
     }
     return anyToolBlock.input;
   }
@@ -251,10 +265,14 @@ export function extractStructuredClaudePayload(message: Anthropic.Message, expec
     (block): block is Anthropic.TextBlock => block.type === 'text' && block.text.trim().length > 0,
   );
   if (textBlock) {
-    return extractJsonFromText(textBlock.text);
+    try {
+      return extractJsonFromText(textBlock.text);
+    } catch (e) {
+      wrapInvalidOutput(`Claude returned non-JSON text: ${(e as Error).message}`);
+    }
   }
 
-  throw new Error('Claude returned no structured tool output or JSON text.');
+  wrapInvalidOutput('Claude returned no structured tool output or JSON text.');
 }
 
 export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiProviders {

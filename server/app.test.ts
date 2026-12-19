@@ -415,14 +415,16 @@ describe('Express Shared API routes (Claude API)', () => {
         .send({ image: SAMPLE_PNG_DATA_URL })
         .expect(502);
       expect(r1.body.code).toBe('CLAUDE_VISION_FAILED');
+      expect(r1.body.upstreamStatus).toBe(401);
+      expect(r1.body.error).toMatch(/invalid or unauthorized/i);
       expect(r1.body.error).not.toContain('sk-ant-leaked-secret');
-      expect(r1.body.error).not.toContain('401');
 
       const r2 = await request(failingAuthApp)
         .post('/api/mutate-rules')
         .send({ phrase: 'zero gravity', gameRules: DEFAULT_GAME_RULES, objects: SAMPLE_OBJECTS })
         .expect(503);
       expect(r2.body.code).toBe('CLAUDE_MUTATION_FAILED');
+      expect(r2.body.upstreamStatus).toBe(529);
       expect(r2.body.error).not.toContain('internal cluster');
 
       expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
