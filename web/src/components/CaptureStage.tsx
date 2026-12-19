@@ -159,7 +159,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     abortRef.current = controller;
 
     try {
-      const normalized = await normalizeImageToDataUrl(rawDataUrl, 1280, 'image/jpeg');
+      const normalized = await normalizeImageToDataUrl(rawDataUrl, 1568, 'image/jpeg');
       const blueprint = await analyzeSceneApi(normalized, sceneHint, controller.signal);
       stopCamera();
       onStartPlay(normalized, blueprint, sceneName || blueprint.themeName);
@@ -313,6 +313,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
         {health && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span
+              title={`Vision model: ${health.visionModel}`}
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
                 health.claudeConfigured
                   ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
@@ -324,9 +325,11 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   health.claudeConfigured ? 'bg-emerald-400' : 'bg-slate-500'
                 }`}
               />
-              Claude Vision {health.mockApis ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
+              {health.visionModel}{' '}
+              {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
             </span>
             <span
+              title={`Mutation model: ${health.mutationModel}`}
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
                 health.claudeConfigured
                   ? 'border-fuchsia-500/35 bg-fuchsia-500/10 text-fuchsia-300'
@@ -338,7 +341,8 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   health.claudeConfigured ? 'bg-fuchsia-400' : 'bg-slate-500'
                 }`}
               />
-              Claude Mutator {health.mockApis ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
+              {health.mutationModel}{' '}
+              {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
             </span>
           </div>
         )}
