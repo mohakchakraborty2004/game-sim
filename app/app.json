@@ -1,0 +1,57 @@
+{
+  "expo": {
+    "name": "Snap & Play",
+    "slug": "snap-and-play",
+    "version": "0.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Snap a photo to turn real objects into a playable platformer level.",
+        "NSPhotoLibraryUsageDescription": "Pick a photo to turn real objects into a playable platformer level.",
+        "NSMicrophoneUsageDescription": "Speak live voice commands to mutate game rules while playing.",
+        "NSSpeechRecognitionUsageDescription": "Recognize spoken rule commands while playing Snap & Play."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#09090b",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ],
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Snap & Play to use your camera to capture playable scenes."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Snap & Play to pick photos to turn into platformer levels."
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow Snap & Play to listen for live voice rule mutations.",
+          "speechRecognitionPermission": "Allow Snap & Play to transcribe live voice commands."
+        }
+      ]
+    ]
+  }
+}
