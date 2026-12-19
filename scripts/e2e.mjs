@@ -98,19 +98,14 @@ async function startTempServer() {
       PORT: String(ENV_PORT),
       MOCK_APIS: useMock,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  let stderrBuf = '';
-  child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString();
+    stdio: ['ignore', 'pipe', 'inherit'],
   });
 
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(
-        `Temporary server exited early (code ${child.exitCode}).\n${stderrBuf.trim() || 'Run "npm install" and try "npm run dev:server" to inspect.'}`,
+        `Temporary server exited early (code ${child.exitCode}). Run "npm install" and try "npm run dev:server" to inspect.`,
       );
     }
     if (await isServerHealthy(BASE_URL)) {
@@ -120,9 +115,7 @@ async function startTempServer() {
   }
 
   child.kill('SIGTERM');
-  throw new Error(
-    `Timed out waiting for temporary server at ${BASE_URL}.\n${stderrBuf.trim()}`,
-  );
+  throw new Error(`Timed out waiting for temporary server at ${BASE_URL}.`);
 }
 
 async function postJson(endpoint, body) {
