@@ -22,6 +22,7 @@ import {
   type AiProviders,
   type SupportedImageMediaType,
 } from './aiClients.js';
+import { ImageTooLargeError, prepareImageForClaude } from './imageOptimize.js';
 import { buildMockMutation, buildMockSceneBlueprint } from './mockAi.js';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -33,8 +34,8 @@ const SUPPORTED_MEDIA_TYPES = new Set([
   'image/gif',
 ]);
 const BASE64_BODY_RE = /^[A-Za-z0-9+/=\s]+$/;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // Anthropic per-image decoded limit (5MB)
-const MAX_BASE64_LENGTH = Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4; // ~6.99M base64 chars
+const MAX_RAW_UPLOAD_BYTES = 16 * 1024 * 1024; // Allow up to 16MB raw upload before server-side downscaling to <5MB
+const MAX_RAW_BASE64_LENGTH = Math.ceil((MAX_RAW_UPLOAD_BYTES * 4) / 3) + 4;
 
 export interface RateLimitConfig {
   windowMs?: number;
@@ -389,12 +390,15 @@ function parseAnalyzeImageInput(body: Record<string, unknown>): ParseImageResult
       error: 'Image payload is too small or empty.',
     };
   }
-  if (imageBase64.length > MAX_BASE64_LENGTH || estimateDecodedBase64Bytes(imageBase64) > MAX_IMAGE_BYTES) {
+  if (
+    imageBase64.length > MAX_RAW_BASE64_LENGTH ||
+    estimateDecodedBase64Bytes(imageBase64) > MAX_RAW_UPLOAD_BYTES
+  ) {
     return {
       ok: false,
       status: 413,
       code: 'IMAGE_TOO_LARGE',
-      error: "Image exceeds Anthropic's 5MB per-image size limit.",
+      error: 'Raw image upload exceeds maximum allowed size (16MB).',
     };
   }
 
@@ -536,7 +540,7 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   app.use(cors(corsOptions));
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '24mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const anthropicKeySet = liveProviders.isClaudeConfigured();
@@ -574,15 +578,24 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const startedAt = performance.now();
     try {
+      const prepared = await prepareImageForClaude(parsed.data.imageBase64, parsed.data.mimeType);
+      if (prepared.resized) {
+        console.log(
+          `[POST /api/analyze-scene] Auto-downscaled image ${(prepared.originalBytes / (1024 * 1024)).toFixed(2)}MB -> ${(prepared.finalBytes / (1024 * 1024)).toFixed(2)}MB (${prepared.width ?? '?'}x${prepared.height ?? '?'}, ${prepared.mimeType})`,
+        );
+      }
       const { raw, model, source } = await providers.analyzeScene({
-        imageBase64: parsed.data.imageBase64,
-        mimeType: parsed.data.mimeType,
+        imageBase64: prepared.imageBase64,
+        mimeType: prepared.mimeType,
         sceneHint,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
       const blueprint = enforceLevelGuardrails(raw, latencyMs, source, model);
       return res.json(blueprint);
     } catch (error) {
+      if (error instanceof ImageTooLargeError) {
+        return sendApiError(res, 413, error.code, error.message);
+      }
       return sendUpstreamError(
         res,
         'POST /api/analyze-scene',
