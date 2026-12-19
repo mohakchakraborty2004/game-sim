@@ -34,8 +34,9 @@ const DOODLE_BRUSHES = [
 export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   const [activeTab, setActiveTab] = useState<InputTab>('webcam');
   const [analyzing, setAnalyzing] = useState(false);
+  const analyzingRef = useRef(false);
   const [capturedPreview, setCapturedPreview] = useState<string | null>(null);
-  const [analyzingLabel, setAnalyzingLabel] = useState('Sending capture to Claude API…');
+  const [analyzingLabel, setAnalyzingLabel] = useState('Sending image directly to Claude API…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Webcam state
@@ -156,12 +157,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     sceneName?: string,
     alreadySized = false,
   ) => {
+    if (analyzingRef.current) return;
+    analyzingRef.current = true;
     setErrorMsg(null);
     setCapturedPreview(rawDataUrl);
     setAnalyzing(true);
     setAnalyzingLabel('Sending image directly to Claude API…');
 
-    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -169,22 +171,36 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
       const payloadDataUrl = alreadySized
         ? rawDataUrl
         : await normalizeImageToDataUrl(rawDataUrl, 1568, 'image/jpeg');
+      if (controller.signal.aborted) return;
       const blueprint = await analyzeSceneApi(payloadDataUrl, sceneHint, controller.signal);
+      if (controller.signal.aborted) return;
       stopCamera();
-      setCapturedPreview(null);
       onStartPlay(payloadDataUrl, blueprint, sceneName || blueprint.themeName);
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if ((err as Error).name === 'AbortError' || controller.signal.aborted) return;
       const msg = (err as Error).message || 'Failed to analyze scene.';
       setErrorMsg(msg);
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      analyzingRef.current = false;
       setAnalyzing(false);
+      setCapturedPreview(null);
     }
+  };
+
+  const handleCancelAnalysis = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    analyzingRef.current = false;
+    setAnalyzing(false);
+    setCapturedPreview(null);
   };
 
   const handleSnapWebcam = () => {
     const video = videoRef.current;
-    if (!video || !cameraReady) return;
+    if (!video || !cameraReady || analyzingRef.current) return;
     const rawW = video.videoWidth || 960;
     const rawH = video.videoHeight || 540;
     const scale = Math.max(rawW, rawH) > 1568 ? 1568 / Math.max(rawW, rawH) : 1;
@@ -199,11 +215,17 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    void runClaudeAnalysis(dataUrl, 'Webcam snapshot of real-world environment', undefined, true);
+    const fitsLimit = Math.max(canvas.width, canvas.height) <= 1568 && dataUrl.length <= 6_000_000;
+    void runClaudeAnalysis(
+      dataUrl,
+      'Webcam snapshot of real-world environment',
+      undefined,
+      fitsLimit,
+    );
   };
 
   const handleFileSelected = (file: File | null | undefined) => {
-    if (!file) return;
+    if (!file || analyzingRef.current) return;
     if (!file.type.startsWith('image/')) {
       setErrorMsg('Please select an image file (PNG, JPEG, or WebP).');
       return;
@@ -211,7 +233,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     setErrorMsg(null);
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
+      if (typeof reader.result === 'string' && !analyzingRef.current) {
         const dataUrl = reader.result;
         setUploadedPreview(dataUrl);
         // Send uploaded photo straight to Claude API immediately
@@ -288,14 +310,15 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
 
   const handlePlayDoodle = () => {
     const canvas = doodleCanvasRef.current;
-    if (!canvas) return;
-    // Capture the doodle canvas directly as a 960x540 PNG screenshot and send straight to Claude
+    if (!canvas || analyzingRef.current) return;
+    // Capture the doodle canvas directly as a PNG screenshot; check actual dims/size before skipping normalization
     const dataUrl = canvas.toDataURL('image/png');
+    const fitsLimit = Math.max(canvas.width, canvas.height) <= 1568 && dataUrl.length <= 6_000_000;
     void runClaudeAnalysis(
       dataUrl,
       'Hand-drawn doodle level: cyan=platforms, green=trampolines, red=hazards, purple=portals, gold=collectibles',
       'Custom Doodle Level',
-      true,
+      fitsLimit,
     );
   };
 
@@ -476,25 +499,32 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
               <label
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setIsDragging(true);
+                  if (!analyzing) setIsDragging(true);
                 }}
                 onDragLeave={() => setIsDragging(false)}
                 onDrop={(e) => {
                   e.preventDefault();
                   setIsDragging(false);
-                  handleFileSelected(e.dataTransfer.files?.[0]);
+                  if (!analyzing) handleFileSelected(e.dataTransfer.files?.[0]);
                 }}
-                className={`relative flex min-h-[280px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed transition ${
-                  isDragging
-                    ? 'border-cyan-400 bg-cyan-500/10'
-                    : 'border-slate-700 bg-slate-900/50 hover:border-slate-500'
+                className={`relative flex min-h-[280px] flex-col items-center justify-center overflow-hidden rounded-xl border-2 border-dashed transition ${
+                  analyzing
+                    ? 'cursor-not-allowed border-slate-800 bg-slate-900/40 opacity-60'
+                    : isDragging
+                      ? 'cursor-pointer border-cyan-400 bg-cyan-500/10'
+                      : 'cursor-pointer border-slate-700 bg-slate-900/50 hover:border-slate-500'
                 }`}
               >
                 <input
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
+                  disabled={analyzing}
+                  aria-label="Upload photo file"
                   className="hidden"
-                  onChange={(e) => handleFileSelected(e.target.files?.[0])}
+                  onChange={(e) => {
+                    handleFileSelected(e.target.files?.[0]);
+                    e.currentTarget.value = '';
+                  }}
                 />
                 {uploadedPreview ? (
                   <img
@@ -517,29 +547,30 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                 )}
               </label>
 
-              <div className="flex flex-wrap items-center justify-end gap-3">
-                {uploadedPreview && (
+              {uploadedPreview && !analyzing && (
+                <div className="flex flex-wrap items-center justify-end gap-3">
                   <button
                     type="button"
-                    onClick={() => setUploadedPreview(null)}
+                    onClick={() => {
+                      setUploadedPreview(null);
+                      setErrorMsg(null);
+                    }}
                     className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
                   >
                     Clear Photo
                   </button>
-                )}
-                <button
-                  type="button"
-                  disabled={!uploadedPreview || analyzing}
-                  onClick={() =>
-                    uploadedPreview &&
-                    void runClaudeAnalysis(uploadedPreview, 'Uploaded photo converted to 2D platformer')
-                  }
-                  className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Sparkles className="h-4 w-4" />
-                  Send to Claude &amp; Play
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void runClaudeAnalysis(uploadedPreview, 'Uploaded photo converted to 2D platformer')
+                    }
+                    className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110"
+                  >
+                    <Sparkles className="h-4 w-4" />
+                    Retry Send to Claude
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -637,10 +668,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
             </div>
             <button
               type="button"
-              onClick={() => {
-                abortRef.current?.abort();
-                setAnalyzing(false);
-              }}
+              onClick={handleCancelAnalysis}
               className="mt-3 text-xs text-slate-400 underline underline-offset-2 transition hover:text-slate-200"
             >
               Cancel
