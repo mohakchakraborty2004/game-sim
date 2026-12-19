@@ -2,10 +2,14 @@ import type {
   ApiErrorResponse,
   CaptureMode,
   DoodleStroke,
+  GameFilters,
+  GenerateGameStreamEvent,
   HealthResponse,
   LevelBlueprint,
   MutateRulesRequest,
   MutationResponse,
+  RepairGameRequest,
+  RepairGameResponse,
 } from '../../../shared/types';
 
 export class ApiClientError extends Error {
@@ -88,6 +92,126 @@ export async function mutateRulesApi(
     signal,
   });
   return parseJsonOrThrow<MutationResponse>(res);
+}
+
+export type GenerateGameCompleteEvent = Extract<GenerateGameStreamEvent, { type: 'complete' }>;
+
+/**
+ * Calls POST /api/generate-game and streams SSE progress events (status -> concept -> progress -> complete).
+ */
+export async function generateGameStreamApi(
+  payload: { image: string; filters?: Partial<GameFilters>; sceneHint?: string },
+  onEvent?: (event: GenerateGameStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<GenerateGameCompleteEvent> {
+  const res = await fetch('/api/generate-game', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    return parseJsonOrThrow<GenerateGameCompleteEvent>(res);
+  }
+
+  let completeEvent: GenerateGameCompleteEvent | null = null;
+  let errorEvent: Extract<GenerateGameStreamEvent, { type: 'error' }> | null = null;
+
+  const processBlock = (rawBlock: string) => {
+    const lines = rawBlock.split(/\r?\n/);
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join('\n').trim();
+    if (!rawJson) return;
+    let evt: GenerateGameStreamEvent;
+    try {
+      evt = JSON.parse(rawJson) as GenerateGameStreamEvent;
+    } catch {
+      return;
+    }
+    onEvent?.(evt);
+    if (evt.type === 'complete') {
+      completeEvent = evt;
+    } else if (evt.type === 'error') {
+      errorEvent = evt;
+    }
+  };
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx = buffer.indexOf('\n\n');
+      while (sepIdx !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        processBlock(block);
+        sepIdx = buffer.indexOf('\n\n');
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const block of buffer.split(/\n\n+/)) {
+        processBlock(block);
+      }
+    }
+  } else {
+    const text = await res.text();
+    for (const block of text.split(/\n\n+/)) {
+      processBlock(block);
+    }
+  }
+
+  if (errorEvent) {
+    const err = errorEvent as Extract<GenerateGameStreamEvent, { type: 'error' }>;
+    throw new ApiClientError(err.error, 502, err.code, err.upstreamStatus, err.model);
+  }
+  if (!completeEvent) {
+    throw new ApiClientError(
+      'Game generation stream ended before completing.',
+      502,
+      'INCOMPLETE_STREAM',
+    );
+  }
+  return completeEvent;
+}
+
+export async function repairGameApi(
+  payload: RepairGameRequest,
+  signal?: AbortSignal,
+): Promise<RepairGameResponse> {
+  const res = await fetch('/api/repair-game', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  return parseJsonOrThrow<RepairGameResponse>(res);
+}
+
+/**
+ * Downscales the user's photo/doodle to a compact data URL (<= 640px) for injection
+ * into window.SNAP_IMAGE inside the sandboxed iframe srcdoc.
+ */
+export async function downscaleImageForSandbox(sourceDataUrl: string): Promise<string> {
+  if (!sourceDataUrl || sourceDataUrl.length < 48_000) {
+    return sourceDataUrl;
+  }
+  try {
+    return await normalizeImageToDataUrl(sourceDataUrl, 640, 'image/jpeg');
+  } catch {
+    return sourceDataUrl;
+  }
 }
 
 const CLIENT_MAX_LONG_EDGE = 1568;

@@ -3,6 +3,8 @@ import {
   Camera,
   Eraser,
   FlipHorizontal2,
+  Gamepad2,
+  Layers,
   Loader2,
   Pencil,
   Play,
@@ -14,6 +16,7 @@ import {
 import type {
   CaptureMode,
   DoodleStroke,
+  GameFilters,
   HealthResponse,
   LevelBlueprint,
   Point2D,
@@ -23,26 +26,46 @@ import { strokesToSurfaces } from '../../../shared/geometry';
 import { SAMPLE_SCENES, type SampleScene } from '../data/sampleScenes';
 import { extractPhotoContours } from '../engine/imageContours';
 import { analyzeSceneApi, normalizeImageToDataUrl } from '../lib/api';
+import { FilterPanel } from './FilterPanel';
 
 type InputTab = 'webcam' | 'upload' | 'doodle';
 
 interface CaptureStageProps {
   health: HealthResponse | null;
+  appMode: 'arcade' | 'classic';
+  onModeChange: (mode: 'arcade' | 'classic') => void;
+  filters: GameFilters;
+  onFiltersChange: (next: GameFilters) => void;
+  arcadeGenerating?: boolean;
+  arcadeError?: string | null;
+  onGenerateArcadeGame: (rawDataUrl: string, sceneHint?: string, alreadySized?: boolean) => void;
   onStartPlay: (imageDataUrl: string, blueprint: LevelBlueprint, sceneName?: string) => void;
 }
 
 const DOODLE_BRUSHES = [
-  { id: 'platform', label: 'Platform', color: '#22d3ee', width: 14 },
-  { id: 'trampoline', label: 'Spring', color: '#34d399', width: 12 },
-  { id: 'hazard', label: 'Hazard', color: '#fb7185', width: 10 },
-  { id: 'portal', label: 'Portal', color: '#c084fc', width: 10 },
-  { id: 'collectible', label: 'Star / Coin', color: '#fbbf24', width: 10 },
-  { id: 'eraser', label: 'Eraser', color: '#0f172a', width: 26 },
+  { id: 'platform', label: 'Cyan Ink', classicLabel: 'Platform', color: '#22d3ee', width: 14 },
+  { id: 'trampoline', label: 'Green Ink', classicLabel: 'Spring', color: '#34d399', width: 12 },
+  { id: 'hazard', label: 'Red Ink', classicLabel: 'Hazard', color: '#fb7185', width: 10 },
+  { id: 'portal', label: 'Purple Ink', classicLabel: 'Portal', color: '#c084fc', width: 10 },
+  { id: 'collectible', label: 'Gold Ink', classicLabel: 'Star / Coin', color: '#fbbf24', width: 10 },
+  { id: 'eraser', label: 'Eraser', classicLabel: 'Eraser', color: '#0f172a', width: 26 },
 ] as const;
 
-export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
+export function CaptureStage({
+  health,
+  appMode,
+  onModeChange,
+  filters,
+  onFiltersChange,
+  arcadeGenerating = false,
+  arcadeError = null,
+  onGenerateArcadeGame,
+  onStartPlay,
+}: CaptureStageProps) {
+  const isArcade = appMode === 'arcade';
   const [activeTab, setActiveTab] = useState<InputTab>('webcam');
   const [analyzing, setAnalyzing] = useState(false);
+  const busy = analyzing || arcadeGenerating;
   const [capturedPreview, setCapturedPreview] = useState<string | null>(null);
   const [analyzingLabel, setAnalyzingLabel] = useState('Sending capture to Claude API…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -273,6 +296,11 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    if (isArcade) {
+      stopCamera();
+      onGenerateArcadeGame(dataUrl, 'Webcam snapshot of real-world environment', true);
+      return;
+    }
     void runClaudeAnalysis(
       dataUrl,
       'Webcam snapshot of real-world environment',
@@ -294,14 +322,16 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
       if (typeof reader.result === 'string') {
         const dataUrl = reader.result;
         setUploadedPreview(dataUrl);
-        // Send uploaded photo straight to Claude API immediately
-        void runClaudeAnalysis(
-          dataUrl,
-          'Uploaded photo converted to 2D platformer',
-          undefined,
-          false,
-          { captureMode: 'upload' },
-        );
+        if (!isArcade) {
+          // Classic mode sends uploaded photo straight to Claude API immediately
+          void runClaudeAnalysis(
+            dataUrl,
+            'Uploaded photo converted to 2D platformer',
+            undefined,
+            false,
+            { captureMode: 'upload' },
+          );
+        }
       }
     };
     reader.readAsDataURL(file);
@@ -446,6 +476,11 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     redrawDoodleCanvas(canvas, strokesRef.current);
     // Capture BOTH the 960x540 PNG screenshot AND raw normalized vector strokes
     const dataUrl = canvas.toDataURL('image/png');
+    if (isArcade) {
+      stopCamera();
+      onGenerateArcadeGame(dataUrl, 'Hand-drawn doodle sketch', true);
+      return;
+    }
     const capturedStrokes = structuredClone(strokesRef.current);
     void runClaudeAnalysis(
       dataUrl,
@@ -461,6 +496,15 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     onStartPlay(scene.imageDataUrl, scene.blueprint, scene.name);
   };
 
+  const handleGenerateSampleArcade = (scene: SampleScene) => {
+    stopCamera();
+    onGenerateArcadeGame(
+      scene.imageDataUrl,
+      `Sample scene: ${scene.name} (${scene.subtitle})`,
+      false,
+    );
+  };
+
   const handleAnalyzeSampleWithClaude = (scene: SampleScene) => {
     void runClaudeAnalysis(
       scene.imageDataUrl,
@@ -471,6 +515,8 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     );
   };
 
+  const activeError = arcadeError || errorMsg;
+
   return (
     <div className="mx-auto max-w-6xl px-4 pb-12 pt-2">
       {/* Hero Header */}
@@ -478,55 +524,106 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
         <div>
           <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300">
             <Sparkles className="h-3.5 w-3.5" />
-            <span>Claude Vision + Sub-Second Claude Live Voice Mutations</span>
+            <span>
+              {isArcade
+                ? 'Claude Game Director + Builder · Photo or Doodle → Endless Arcade Game'
+                : 'Classic Level Mode · Claude Vision Platformer + Live Voice Mutations'}
+            </span>
           </div>
           <h1 className="bg-gradient-to-r from-white via-cyan-200 to-fuchsia-300 bg-clip-text text-3xl font-black tracking-tight text-transparent sm:text-4xl">
             Snap &amp; Play
           </h1>
           <p className="mt-1 max-w-2xl text-sm text-slate-400">
-            Snap your desk, upload any photo, or sketch a 5-second doodle. Claude Vision maps real objects
-            into aligned 2D platformer hitboxes, and Claude Haiku mutates physics &amp; hazards live as you
-            speak mid-jump.
+            {isArcade
+              ? 'Snap anything, upload a photo, or sketch a 5-second doodle. Claude studies what you drew, invents a fitting endless arcade game (racer, flyer, runner, jumper, brainrot chaos), and builds a playable HTML5 game live.'
+              : 'Classic Level Mode: Claude Vision maps your photo or doodle directly into 2D platformer geometry, and Claude Haiku mutates physics & hazards live as you speak.'}
           </p>
         </div>
 
-        {/* Live API Status Pill */}
-        {health && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span
-              title={`Vision model: ${health.visionModel}`}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
-                health.claudeConfigured
-                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                  : 'border-slate-700 bg-slate-900/80 text-slate-400'
+        {/* Mode Switcher & Live API Status */}
+        <div className="flex flex-col items-start gap-2 sm:items-end">
+          <div
+            role="tablist"
+            aria-label="Game mode"
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-950/85 p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isArcade}
+              onClick={() => onModeChange('arcade')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                isArcade
+                  ? 'bg-gradient-to-r from-cyan-400 to-fuchsia-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health.claudeConfigured ? 'bg-emerald-400' : 'bg-slate-500'
-                }`}
-              />
-              {health.visionModel}{' '}
-              {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
-            </span>
-            <span
-              title={`Mutation model: ${health.mutationModel}`}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
-                health.claudeConfigured
-                  ? 'border-fuchsia-500/35 bg-fuchsia-500/10 text-fuchsia-300'
-                  : 'border-slate-700 bg-slate-900/80 text-slate-400'
+              <Gamepad2 className="h-3.5 w-3.5" />
+              Endless Arcade
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isArcade}
+              onClick={() => onModeChange('classic')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                !isArcade
+                  ? 'bg-slate-800 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  health.claudeConfigured ? 'bg-fuchsia-400' : 'bg-slate-500'
-                }`}
-              />
-              {health.mutationModel}{' '}
-              {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
-            </span>
+              <Layers className="h-3.5 w-3.5" />
+              Classic Level
+            </button>
           </div>
-        )}
+
+          {health && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span
+                title={`Director / Vision model: ${health.visionModel}`}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
+                  health.claudeConfigured
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                    : 'border-slate-700 bg-slate-900/80 text-slate-400'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    health.claudeConfigured ? 'bg-emerald-400' : 'bg-slate-500'
+                  }`}
+                />
+                {health.visionModel}{' '}
+                {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
+              </span>
+              {isArcade && health.builderModel && health.builderModel !== health.visionModel && (
+                <span
+                  title={`Builder model: ${health.builderModel}`}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 font-medium text-cyan-300"
+                >
+                  Builder: {health.builderModel}
+                </span>
+              )}
+              {!isArcade && (
+                <span
+                  title={`Mutation model: ${health.mutationModel}`}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
+                    health.claudeConfigured
+                      ? 'border-fuchsia-500/35 bg-fuchsia-500/10 text-fuchsia-300'
+                      : 'border-slate-700 bg-slate-900/80 text-slate-400'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      health.claudeConfigured ? 'bg-fuchsia-400' : 'bg-slate-500'
+                    }`}
+                  />
+                  {health.mutationModel}{' '}
+                  {health.mockApis ? '(Mock)' : health.anthropicKeySet ? 'Ready' : 'No Key'}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Main Capture Studio Card */}
@@ -578,14 +675,16 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
         </div>
 
         {/* Tab Panel Body */}
-        <div className="p-5">
-          {errorMsg && (
+        <div className="space-y-4 p-5">
+          {activeError && (
             <div
               role="alert"
-              className="mb-4 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200"
+              className="rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200"
             >
-              <strong className="font-semibold">Scene Analysis Error: </strong>
-              {errorMsg}
+              <strong className="font-semibold">
+                {isArcade ? 'Game Generation Error: ' : 'Scene Analysis Error: '}
+              </strong>
+              {activeError}
             </div>
           )}
 
@@ -610,6 +709,10 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                 )}
               </div>
 
+              {isArcade && (
+                <FilterPanel filters={filters} onChange={onFiltersChange} disabled={busy} />
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
@@ -622,12 +725,12 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
 
                 <button
                   type="button"
-                  disabled={!cameraReady || analyzing}
+                  disabled={!cameraReady || busy}
                   onClick={handleSnapWebcam}
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Camera className="h-4 w-4" />
-                  Snap &amp; Generate Level
+                  {isArcade ? 'Snap & Generate Game' : 'Snap & Generate Level'}
                 </button>
               </div>
             </div>
@@ -674,11 +777,15 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                       Drag &amp; drop any photo or click to upload
                     </p>
                     <p className="text-xs text-slate-500">
-                      Desk photos, whiteboards, notebooks, bookshelves — PNG, JPG, or WebP
+                      Desk photos, whiteboards, notebooks, cars, pets — PNG, JPG, or WebP
                     </p>
                   </div>
                 )}
               </label>
+
+              {isArcade && (
+                <FilterPanel filters={filters} onChange={onFiltersChange} disabled={busy} />
+              )}
 
               <div className="flex flex-wrap items-center justify-end gap-3">
                 {uploadedPreview && (
@@ -692,21 +799,25 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                 )}
                 <button
                   type="button"
-                  disabled={!uploadedPreview || analyzing}
-                  onClick={() =>
-                    uploadedPreview &&
-                    void runClaudeAnalysis(
-                      uploadedPreview,
-                      'Uploaded photo converted to 2D platformer',
-                      undefined,
-                      false,
-                      { captureMode: 'upload' },
-                    )
-                  }
+                  disabled={!uploadedPreview || busy}
+                  onClick={() => {
+                    if (!uploadedPreview) return;
+                    if (isArcade) {
+                      onGenerateArcadeGame(uploadedPreview, 'Uploaded photo', false);
+                    } else {
+                      void runClaudeAnalysis(
+                        uploadedPreview,
+                        'Uploaded photo converted to 2D platformer',
+                        undefined,
+                        false,
+                        { captureMode: 'upload' },
+                      );
+                    }
+                  }}
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Sparkles className="h-4 w-4" />
-                  Send to Claude &amp; Play
+                  {isArcade ? 'Generate Game' : 'Send to Claude & Play'}
                 </button>
               </div>
             </div>
@@ -736,7 +847,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                           style={{ backgroundColor: b.color }}
                         />
                       )}
-                      {b.label}
+                      {isArcade ? b.label : b.classicLabel}
                     </button>
                   ))}
                 </div>
@@ -772,18 +883,24 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                 className="aspect-video w-full cursor-crosshair touch-none rounded-xl border border-slate-700 bg-slate-950"
               />
 
+              {isArcade && (
+                <FilterPanel filters={filters} onChange={onFiltersChange} disabled={busy} />
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-slate-400">
-                  Tip: Draw anything (a truck, castle, hills, ramps) — every stroke becomes a solid walkable surface!
+                  {isArcade
+                    ? 'Tip: Sketch a car on a road, a bird in the clouds, a stick figure, or pure chaos — Claude turns your drawing into an endless arcade game!'
+                    : 'Tip: Draw anything (a truck, castle, hills, ramps) — every stroke becomes a solid walkable surface!'}
                 </p>
                 <button
                   type="button"
-                  disabled={!hasDoodleStrokes || analyzing}
+                  disabled={!hasDoodleStrokes || busy}
                   onClick={handlePlayDoodle}
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Sparkles className="h-4 w-4" />
-                  Capture Doodle &amp; Send to Claude
+                  {isArcade ? 'Generate Game' : 'Capture Doodle & Send to Claude'}
                 </button>
               </div>
             </div>
@@ -852,24 +969,49 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                 <h3 className="text-sm font-bold text-white">{scene.name}</h3>
                 <p className="mt-0.5 line-clamp-1 text-xs text-slate-400">{scene.subtitle}</p>
                 <div className="mt-3 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handlePlaySampleInstant(scene)}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-cyan-400"
-                  >
-                    <Play className="h-3.5 w-3.5 fill-current" />
-                    Play Instant
-                  </button>
-                  <button
-                    type="button"
-                    disabled={analyzing}
-                    onClick={() => handleAnalyzeSampleWithClaude(scene)}
-                    title="Send this sample image to /api/analyze-scene with Claude Vision"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-fuchsia-500/60 hover:text-fuchsia-200 disabled:opacity-40"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Claude
-                  </button>
+                  {isArcade ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleGenerateSampleArcade(scene)}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:brightness-110 disabled:opacity-40"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Generate Game
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePlaySampleInstant(scene)}
+                        title="Play this sample in Classic Platformer mode"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-cyan-500/60 hover:text-cyan-200"
+                      >
+                        <Play className="h-3 w-3 fill-current" />
+                        Classic
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handlePlaySampleInstant(scene)}
+                        className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-cyan-400"
+                      >
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        Play Instant
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleAnalyzeSampleWithClaude(scene)}
+                        title="Send this sample image to /api/analyze-scene with Claude Vision"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-fuchsia-500/60 hover:text-fuchsia-200 disabled:opacity-40"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Claude
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>

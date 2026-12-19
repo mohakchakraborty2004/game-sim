@@ -1,41 +1,42 @@
 # Snap & Play
 
-**Turn any webcam photo, uploaded image, or 5-second doodle into a playable 2D platformer overlaid directly onto the real image** — powered by the **Claude API** (`@anthropic-ai/sdk`) with **Claude Vision** (`claude-sonnet-5-5`) for multimodal scene-to-level mapping and **Claude Haiku** (`claude-haiku-5-5`) for fast, hands-free live voice rule mutations while you play.
+**Turn any webcam photo, uploaded image, or 5-second doodle into a playable, never-ending arcade game** — powered by the **Claude API** (`@anthropic-ai/sdk`). Claude studies what your image depicts, imagines a fitting arcade loop (Subway Surfers runner, endless car racer, Flappy Bird flyer, Doodle Jump climber, dodger, shoot-'em-up, or pure brainrot chaos), and builds a self-contained HTML5 Canvas game that runs inside a network-blocked sandboxed iframe.
+
+A secondary **Classic Level** mode preserves the original photo/doodle 2D platformer with sub-second live voice rule mutations.
+
+## How It Works
+
+Pipeline (**full spec in [`docs/master-prompt.md`](docs/master-prompt.md)**):
+
+1. **Capture** — Snap via webcam, upload/drag-and-drop any photo, sketch on the Quick Doodle Pad, or pick a built-in sample scene.
+2. **6 Director Filters (all default to `Auto`)** — Optionally steer **Genre**, **Camera / View**, **Graphics Style**, **Color Grading**, **Vibe / Brainrot Level**, and **Difficulty & Pace** (layered onto both stages as a `PLAYER DIRECTIVES` block).
+3. **Stage 1 — Game Director (`CLAUDE_VISION_MODEL`)** — Studies the image and calls `emit_game_concept` to stream a structured `GameConcept` (title, tagline, detected subjects, genre, controls, obstacles, pickups, power-ups, difficulty curve, palette, image crop boxes, announcer lines, and death lines). The UI shows the **Game Concept Card** immediately while Stage 2 builds.
+4. **Stage 2 — Game Builder (`CLAUDE_BUILDER_MODEL`)** — Streams live build progress and generates one self-contained HTML5 Canvas 2D + WebAudio game with zero external resources.
+5. **Sandboxed Execution + Auto-Repair + Built-in Templates** — Runs inside `<iframe sandbox="allow-scripts">` (no `allow-same-origin`) with a strict network-blocking CSP meta tag (`default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-src 'none'`) and `window.SNAP_IMAGE` injected before the game script executes. Listens for `snap:ready`, `snap:score`, and `snap:error`. If `snap:error` fires or `snap:ready` does not arrive within **8 seconds**, Snap & Play runs **one automatic repair pass** (`POST /api/repair-game`) and then falls back to one of **4 built-in parameterized arcade templates** (`lane_runner`, `one_tap_flyer`, `dodger`, `vertical_jumper`) so every capture produces a playable game.
+6. **Play Controls** — Automatic iframe keyboard focus, **Regenerate** (same filters), **Remix** (tweak any of the 6 filters), **Download `.html`** (offline-playable self-contained file), and **Fullscreen**.
 
 ## Repository Layout
 
-- **`server/`** — Shared Express + TypeScript backend consumed by both `web/` and the mobile/Expo app (`app/`). Binds `0.0.0.0` on port `8787` (default) with CORS enabled for localhost, LAN IPv4/mDNS, and Expo origins. See **[`server/API.md`](server/API.md)** for the full HTTP contract.
+- **`docs/master-prompt.md`** — Full Stage 1 Director, Stage 2 Builder, host protocol, repair pass, and 6-filter specification.
+- **`server/`** — Shared Express + TypeScript backend consumed by both `web/` and the mobile/Expo app (`app/`).
+  - **`server/prompts/gamePrompts.ts`** — Stage 1, Stage 2, and Repair prompts + filter-to-directive composition + `emit_game_concept` tool schema.
+  - **`server/templates/`** — 4 built-in fallback HTML5 Canvas arcade templates (`laneRunner.ts`, `oneTapFlyer.ts`, `dodger.ts`, `verticalJumper.ts`) parameterized by any `GameConcept`.
+  - **`server/API.md`** — Complete HTTP and SSE streaming API contract.
 - **`web/`** — Vite + React + TypeScript + Tailwind CSS desktop/browser frontend (`http://localhost:5173`, proxying `/api` to `http://localhost:8787`).
-- **`shared/`** — Shared TypeScript types (`shared/types.ts`), stroke-to-collider & jump-arc reachability geometry (`shared/geometry.ts`), and defensive JSON / playability / physics guardrails (`shared/guardrails.ts`).
-- **`scripts/e2e.mjs`** — Node E2E verification script that posts built-in sample images plus any images in `test-assets/` to `/api/analyze-scene` and runs a sequence of filler + mutation phrases against `/api/mutate-rules`.
-- **`test-assets/`** — Drop real test photos or doodles here (e.g., coke can photo, hand-drawn doodle) to exercise them automatically with `npm run e2e`.
+- **`shared/`** — Shared TypeScript types & filter enums (`shared/types.ts`), concept/filter validation & sandboxed HTML CSP/`SNAP_IMAGE` guardrails (`shared/guardrails.ts`), and Classic Level geometry (`shared/geometry.ts`).
+- **`app/`** — Expo mobile app (unchanged and compatible with `/api/analyze-scene` and `/api/mutate-rules`).
+- **`scripts/e2e.mjs`** — Node E2E verification script exercising `/api/health`, `/api/generate-game` (SSE), `/api/repair-game`, `/api/analyze-scene`, and `/api/mutate-rules`.
 
-## Features
+## 6 Director Filters
 
-- **3 Capture Modes + Built-In Sample Scenes**
-  - **Webcam Snapshot** with live preview, mirror toggle, instant capture, and client-side edge/contour extraction so real objects in the photo become walkable surfaces.
-  - **Upload / Drag-and-Drop Photo** supporting PNG, JPEG, and WebP with client-side contour extraction combined with Claude's mapped object boxes.
-  - **Quick Doodle Pad** with color-coded role pens (Platform, Spring, Hazard, Portal, Star, stroke-aware Eraser) and undo. Captures both the PNG and normalized vector polylines so every stroke you draw becomes a glowing, sloped, walkable surface in the engine.
-  - **3 Built-In Sample Scenes** (*Messy Desk*, *Hand-Drawn Level*, *Neon Arcade Shelf*) so the demo works immediately even without a camera or API key.
-- **Claude Vision → Geometry-Anchored Level Blueprint (`POST /api/analyze-scene`)**
-  - Accepts `{ image: dataURL }` or `{ image: { mediaType, base64 } }` plus optional `sceneHint`, `captureMode`, and normalized doodle `strokes`.
-  - Uses Anthropic's official `@anthropic-ai/sdk` with `CLAUDE_VISION_MODEL` (default `claude-sonnet-5-5`) and structured tool use (`emit_level_blueprint`) to identify what the drawing/photo depicts (`subject`) and anchor spawn, goal, collectibles, trampolines, hazards, portals, and moving platforms directly onto the drawn shapes or visible objects (`anchoredPart`).
-  - Converts doodle strokes and extracted photo contours into thick-line `SurfaceSegment` colliders, verifies spawn-to-goal reachability via a parabolic jump-arc BFS (adding minimal helper stepping surfaces only when unreachable), and never injects generic floating platforms over drawn geometry.
-- **60fps Geometry & Photo-Overlay 2D Canvas Engine**
-  - Renders drawn doodles as glowing neon level geometry (with sloped/curved stroke physics for running over roofs, ramps, and wheel arches) and renders real photos with glowing contour ledges and toggleable stylization filters (**Original**, **Neon Blueprint**, **Arcade Dim**).
-  - Tight platformer feel: WASD / Arrow keys + Space, coyote time, jump buffering, double/multi-jump, squash-and-stretch character with expressive eyes, particle bursts, mutation shockwaves, weather FX, screen shake, and procedural Web Audio API sound effects (with mute toggle).
-- **Hands-Free Always-On Live Voice Mutations (`POST /api/mutate-rules`)**
-  - Continuous browser `SpeechRecognition` activates automatically in Play Mode so both hands stay on WASD / Arrow keys.
-  - Floating **Live Mic Pill** with `AnalyserNode` voice-level waveform, real-time interim transcript, neon mutation flash, and a 3-mode selector (**Live**, **Hold V** Push-to-Talk, **Mute**), plus a fallback text box & one-click preset chips that never steal keyboard focus.
-  - Fires immediately on `isFinal` or after a `550ms` silence debounce on stable interim phrases (≥ 2 words) with `AbortController` cancellation and deduplication.
-  - Uses `@anthropic-ai/sdk` with `CLAUDE_MUTATION_MODEL` (default `claude-haiku-5-5`), forced tool use (`emit_rule_mutation`), and **smart filler filtering** (casual remarks like *"whoa nice"* or *"oh no"* return `{ "ignored": true }`).
-  - Hot-applies physics patches (clamped to safe playable ranges), weather/visual FX, targeted object mutations (e.g. *"turn the mug into a laser turret!"*), and enemy spawns with zero restart and displays exact round-trip latency (`⚡ Claude mutated in 135ms`).
-
-## Browser & Secure Context Requirements
-
-- **Recommended Browsers:** Use a Chromium-based browser (**Google Chrome, Microsoft Edge, or Arc**) for full built-in `SpeechRecognition` (`webkitSpeechRecognition`) hands-free voice support.
-- **Secure Context Required:** Always open the web app on **`http://localhost:5173`** (or deploy behind **`https://`**). Never access the web app via a bare LAN IP over HTTP (e.g. `http://192.168.x.x:5173`), because browsers block microphone (`SpeechRecognition` / `getUserMedia`) and webcam access on insecure origins. (Native mobile / Expo apps connect directly to the shared API on `http://<LAN-IP>:8787`.)
-- **Graceful Fallback:** On unsupported browsers or insecure origins, Snap & Play displays a concise non-blocking banner while keeping Photo Upload, Quick Doodle Pad, Sample Scenes, and text/chip rule mutations fully usable.
+| Filter | Options (default: `Auto`) |
+|---|---|
+| **Genre** | Auto · Endless Runner (Subway Surfers lanes) · Lane Racer · One-Tap Flyer (Flappy) · Vertical Jumper (Doodle Jump) · Shoot-'em-up · Dodge & Survive · Catch & Collect · Rhythm Dash (Geometry Dash) |
+| **Camera / View** | Auto · Side-scroller · Top-down · Pseudo-3D lanes (behind player) · Vertical scroller |
+| **Graphics Style** | Auto · Pixel Art 8-bit · Neon Vector · Your Doodle · Flat Minimal · Retro CRT Arcade · Paper Cut-out |
+| **Color Grading** | Auto · Synthwave · Game Boy Green · Pastel Dream · Noir Mono · Vaporwave Acid · High-Contrast Comic |
+| **Vibe / Brainrot Level** | Auto · Chill & Coherent · Silly · Unhinged · Full Brainrot |
+| **Difficulty & Pace** | Auto · Zen · Normal · Sweaty · Speedrun Ramp |
 
 ## Quick Start
 
@@ -56,12 +57,13 @@ cp .env.example .env
 ```env
 ANTHROPIC_API_KEY=your_anthropic_api_key
 CLAUDE_VISION_MODEL=claude-sonnet-5-5
+CLAUDE_BUILDER_MODEL=claude-sonnet-5-5
 CLAUDE_MUTATION_MODEL=claude-haiku-5-5
 PORT=8787
 MOCK_APIS=0
 ```
 
-> **Running without an API key?** Set `MOCK_APIS=1` (e.g. `MOCK_APIS=1 npm run dev`) to serve realistic canned responses (including filler filtering for `"whoa nice"`) on both `/api/analyze-scene` and `/api/mutate-rules`.
+> **Running without an API key?** Set `MOCK_APIS=1` (e.g. `MOCK_APIS=1 npm run dev`). Mock mode returns a deterministic `GameConcept` honoring all 6 filters plus a working built-in template game so the UI, tests, and E2E run cleanly offline.
 
 ### 3. Run Development Server (Shared API + Web Frontend)
 
@@ -73,30 +75,16 @@ This starts both:
 - Shared Express API on **`http://0.0.0.0:8787`** (`http://localhost:8787`)
 - Vite Web App on **`http://localhost:5173`** (proxying `/api` → `http://localhost:8787`)
 
-Open **`http://localhost:5173`** in Chrome, Edge, or Arc.
+Open **`http://localhost:5173`** in Chrome, Edge, or Arc (use `localhost` or `https://` for webcam & Classic Level voice permissions).
 
-### 4. Run End-to-End API Script
-
-With the server running (either live with `ANTHROPIC_API_KEY` or `MOCK_APIS=1`):
+### 4. Run Tests & End-to-End Verification
 
 ```bash
+npm run typecheck
+npm test
+npm run build
 npm run e2e
-# or against a custom URL:
-node scripts/e2e.mjs http://localhost:8787
 ```
-
-It tests `GET /api/health`, posts built-in samples plus any images in `test-assets/` to `POST /api/analyze-scene`, and runs a sequence of filler + live mutation phrases against `POST /api/mutate-rules`.
-
-## Voice Commands to Try Mid-Jump
-
-- *"Zero gravity!"*
-- *"Floor is lava!"*
-- *"Turn the coffee mug into a laser turret!"*
-- *"Spawn a chaser!"*
-- *"Neon rain and super speed!"*
-- *"Matrix mode slow motion!"*
-- *"Reset rules"*
-- Casual exclamations like *"whoa nice"* or *"oh no"* are automatically ignored!
 
 ## Scripts
 
@@ -106,5 +94,5 @@ It tests `GET /api/health`, posts built-in samples plus any images in `test-asse
 - `npm run typecheck` — Type-check both `web/` (`tsconfig.json`) and `server/` (`tsconfig.server.json`).
 - `npm run build` — Run TypeScript checks and build production Vite bundle (`web/dist/`).
 - `npm start` — Serve the production web bundle and shared API routes from Express.
-- `npm test` — Run all unit, API, CORS, guardrail, and UI/cleanup tests with Vitest.
-- `npm run e2e` — Run `scripts/e2e.mjs` against `http://localhost:8787`.
+- `npm test` — Run all unit, guardrail, prompt, template JSDOM boot, API, and UI flow tests with Vitest.
+- `npm run e2e` — Run `scripts/e2e.mjs` (auto-starts a temporary mock server if none is running and `ANTHROPIC_API_KEY` is unset).

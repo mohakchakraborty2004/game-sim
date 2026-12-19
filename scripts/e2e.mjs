@@ -137,6 +137,31 @@ async function postJson(endpoint, body) {
   return json;
 }
 
+async function postSse(endpoint, body) {
+  const res = await fetch(`${BASE_URL}${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from ${endpoint}: ${text.slice(0, 240)}`);
+  }
+  const events = text
+    .split(/\n\n+/)
+    .map((block) =>
+      block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n')
+        .trim(),
+    )
+    .filter(Boolean)
+    .map((raw) => JSON.parse(raw));
+  return events;
+}
+
 async function collectTestImages() {
   const sampleBase64 = await buildSampleDeskPngBase64();
   const items = [
@@ -303,6 +328,88 @@ async function main() {
         );
       }
     }
+
+    // 4. POST /api/generate-game (SSE streaming — default Auto + custom 6-filter override)
+    const sampleImage = testImages[0].image;
+    const generateCases = [
+      {
+        label: 'Auto filters (car doodle hint)',
+        sceneHint: 'A doodle of a car on a highway road',
+        filters: {},
+        expectedGenre: null,
+      },
+      {
+        label: 'Custom 6 filters (Lane Racer + Synthwave + Full Brainrot)',
+        sceneHint: 'Desk photo with soda can',
+        filters: {
+          genre: 'lane_racer',
+          cameraView: 'pseudo_3d_lanes',
+          graphicsStyle: 'your_doodle',
+          colorGrading: 'synthwave',
+          vibe: 'full_brainrot',
+          difficulty: 'speedrun_ramp',
+        },
+        expectedGenre: 'lane_racer',
+      },
+    ];
+
+    console.log(`\n4) POST /api/generate-game (${generateCases.length} SSE stream run(s)):`);
+    let lastComplete = null;
+    for (const tc of generateCases) {
+      const events = await postSse('/api/generate-game', {
+        image: sampleImage,
+        sceneHint: tc.sceneHint,
+        filters: tc.filters,
+      });
+      const conceptEvt = events.find((e) => e.type === 'concept');
+      const completeEvt = events.find((e) => e.type === 'complete');
+      const errorEvt = events.find((e) => e.type === 'error');
+      if (errorEvt) {
+        throw new Error(`POST /api/generate-game error event: ${JSON.stringify(errorEvt)}`);
+      }
+      if (!conceptEvt || !completeEvt) {
+        throw new Error(`POST /api/generate-game missing concept or complete event (${events.map((e) => e.type).join(',')})`);
+      }
+      if (tc.expectedGenre && conceptEvt.concept.genre !== tc.expectedGenre) {
+        throw new Error(
+          `Expected genre=${tc.expectedGenre}, received ${conceptEvt.concept.genre}`,
+        );
+      }
+      if (!completeEvt.html || !completeEvt.html.includes('snap:ready')) {
+        throw new Error('Generated game HTML is missing snap:ready host protocol call');
+      }
+      lastComplete = completeEvt;
+      console.log(
+        `   ✓ ${tc.label}: "${conceptEvt.concept.title}" (${conceptEvt.concept.genre}, ${completeEvt.source}, ${completeEvt.html.length} chars, ${completeEvt.totalLatencyMs}ms)`,
+      );
+    }
+
+    // 5. POST /api/repair-game (repair pass + forceTemplate fallback)
+    console.log('\n5) POST /api/repair-game:');
+    const repaired = await postJson('/api/repair-game', {
+      html: lastComplete.html,
+      error: 'Simulated ReferenceError: missingHero is not defined',
+      concept: lastComplete.concept,
+    });
+    if (!repaired.html || !repaired.html.includes('snap:ready')) {
+      throw new Error('POST /api/repair-game returned invalid HTML');
+    }
+    console.log(
+      `   ✓ repair pass -> source=${repaired.source}, fallbackUsed=${repaired.fallbackUsed}, ${repaired.html.length} chars (${repaired.latencyMs}ms)`,
+    );
+
+    const templateFallback = await postJson('/api/repair-game', {
+      html: lastComplete.html,
+      error: 'Simulated timeout',
+      concept: lastComplete.concept,
+      forceTemplate: true,
+    });
+    if (!templateFallback.fallbackUsed || templateFallback.source !== 'template') {
+      throw new Error('POST /api/repair-game forceTemplate did not return template fallback');
+    }
+    console.log(
+      `   ✓ forceTemplate fallback -> templateId=${templateFallback.templateId}, ${templateFallback.html.length} chars (${templateFallback.latencyMs}ms)`,
+    );
 
     console.log('\n✅ All E2E checks passed!\n');
   } finally {

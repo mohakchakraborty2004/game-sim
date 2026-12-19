@@ -12,13 +12,18 @@ import {
   type CompactObjectSummary,
   type GameRole,
   type GameRules,
+  type GenerateGameStreamEvent,
   type HealthResponse,
+  type RepairGameResponse,
 } from '../shared/types.js';
 import { sanitizeStrokes } from '../shared/geometry.js';
 import {
+  assertSafeGameHtml,
   enforceLevelGuardrails,
+  sanitizeGameFilters,
   sanitizeGameRules,
   sanitizeMutationResponse,
+  validateAndSanitizeGameConcept,
 } from '../shared/guardrails.js';
 import {
   createLiveAiProviders,
@@ -31,7 +36,12 @@ import {
   InvalidImageError,
   prepareImageForClaude,
 } from './imageOptimize.js';
-import { buildMockMutation, buildMockSceneBlueprint } from './mockAi.js';
+import {
+  buildMockGameConcept,
+  buildMockMutation,
+  buildMockSceneBlueprint,
+} from './mockAi.js';
+import { buildTemplateGameForConcept } from './templates/index.js';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
 const SUPPORTED_MEDIA_TYPES = new Set([
@@ -57,6 +67,7 @@ export interface CreateAppOptions {
   serveStatic?: boolean;
   apiSharedSecret?: string;
   rateLimit?: RateLimitConfig | false;
+  buildFallbackTemplate?: typeof buildTemplateGameForConcept;
 }
 
 /**
@@ -512,6 +523,7 @@ export function createApp(options: CreateAppOptions = {}) {
   const app = express();
   const mockApis = options.mockApis ?? isMockApisEnabled(process.env);
   const liveProviders = options.providers ?? createLiveAiProviders(process.env);
+  const buildFallbackTemplate = options.buildFallbackTemplate ?? buildTemplateGameForConcept;
   const sharedSecret = (options.apiSharedSecret ?? process.env.API_SHARED_SECRET ?? '').trim();
 
   const windowMs =
@@ -532,10 +544,14 @@ export function createApp(options: CreateAppOptions = {}) {
     ...(options.rateLimit === false ? [] : [createEndpointRateLimiter(mutateMax, windowMs)]),
   ];
 
+  const getBuilderModel = () =>
+    liveProviders.getBuilderModel ? liveProviders.getBuilderModel() : liveProviders.getVisionModel();
+
   const providers: AiProviders = mockApis
     ? {
         isClaudeConfigured: () => liveProviders.isClaudeConfigured(),
         getVisionModel: () => liveProviders.getVisionModel(),
+        getBuilderModel,
         getMutationModel: () => liveProviders.getMutationModel(),
         async analyzeScene({ sceneHint, strokes }) {
           return {
@@ -548,6 +564,32 @@ export function createApp(options: CreateAppOptions = {}) {
           return {
             raw: buildMockMutation(phrase, gameRules, objects),
             model: `${liveProviders.getMutationModel()} (mock)`,
+            source: 'mock',
+          };
+        },
+        async directGameConcept({ filters, sceneHint }) {
+          return {
+            raw: buildMockGameConcept(filters, sceneHint),
+            model: `${liveProviders.getVisionModel()} (mock)`,
+            source: 'mock',
+          };
+        },
+        async buildGameHtml({ concept, onProgress }) {
+          const { html } = buildTemplateGameForConcept(concept);
+          const totalLines = html.split('\n').length;
+          onProgress?.({ chars: Math.floor(html.length * 0.45), estimatedLines: Math.floor(totalLines * 0.45) });
+          onProgress?.({ chars: html.length, estimatedLines: totalLines });
+          return {
+            html,
+            model: `${getBuilderModel()} (mock)`,
+            source: 'mock',
+          };
+        },
+        async repairGameHtml({ concept }) {
+          const { html } = buildTemplateGameForConcept(concept);
+          return {
+            html,
+            model: `${getBuilderModel()} (mock)`,
             source: 'mock',
           };
         },
@@ -567,6 +609,7 @@ export function createApp(options: CreateAppOptions = {}) {
   };
 
   const analyzeJsonParser = express.json({ limit: '24mb' });
+  const repairJsonParser = express.json({ limit: '2mb' });
   const defaultJsonParser = express.json({ limit: '100kb' });
 
   app.use(cors(corsOptions));
@@ -575,6 +618,7 @@ export function createApp(options: CreateAppOptions = {}) {
     const anthropicKeySet = liveProviders.isClaudeConfigured();
     const configured = mockApis || anthropicKeySet;
     const visionModel = providers.getVisionModel();
+    const builderModel = providers.getBuilderModel ? providers.getBuilderModel() : visionModel;
     const mutationModel = providers.getMutationModel();
     const payload: HealthResponse = {
       status: 'ok',
@@ -582,9 +626,11 @@ export function createApp(options: CreateAppOptions = {}) {
       claudeConfigured: configured,
       mockApis,
       visionModel,
+      builderModel,
       mutationModel,
       models: {
         vision: { id: visionModel, configured },
+        builder: { id: builderModel, configured },
         mutation: { id: mutationModel, configured },
       },
     };
@@ -740,6 +786,323 @@ export function createApp(options: CreateAppOptions = {}) {
       );
     }
   });
+
+  app.post(
+    '/api/generate-game',
+    ...analyzeGuard,
+    analyzeJsonParser,
+    async (req: Request, res: Response) => {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
+      }
+
+      const parsed = parseAnalyzeImageInput(body);
+      if (!parsed.ok) {
+        return sendApiError(res, parsed.status, parsed.code, parsed.error);
+      }
+
+      const filters = sanitizeGameFilters(body.filters);
+      const sceneHint =
+        typeof body.sceneHint === 'string' ? body.sceneHint.trim().slice(0, 200) : undefined;
+
+      // Pre-validate / downscale image BEFORE opening SSE headers so 400/413 errors stay JSON
+      let imageBase64 = parsed.data.imageBase64;
+      let mimeType = parsed.data.mimeType;
+      try {
+        if (mockApis) {
+          if (estimateDecodedBase64Bytes(imageBase64) > CLAUDE_MAX_IMAGE_BYTES) {
+            throw new ImageTooLargeError("Image exceeds Anthropic's 5MB per-image size limit.");
+          }
+        } else {
+          const prepared = await prepareImageForClaude(imageBase64, mimeType);
+          imageBase64 = prepared.imageBase64;
+          mimeType = prepared.mimeType;
+        }
+      } catch (error) {
+        if (error instanceof ImageTooLargeError) {
+          return sendApiError(res, 413, error.code, error.message);
+        }
+        if (error instanceof InvalidImageError) {
+          return sendApiError(res, 400, error.code, error.message);
+        }
+        return sendApiError(res, 400, 'INVALID_IMAGE_DATA', 'Unable to decode uploaded image.');
+      }
+
+      if (!mockApis && !providers.isClaudeConfigured()) {
+        return sendApiError(
+          res,
+          503,
+          'MISSING_ANTHROPIC_KEY',
+          'Server is missing ANTHROPIC_API_KEY configuration. Add ANTHROPIC_API_KEY to .env or enable MOCK_APIS=1.',
+          { model: providers.getVisionModel() },
+        );
+      }
+
+      // Open Server-Sent Events stream
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      let closed = false;
+      res.on('close', () => {
+        closed = true;
+      });
+
+      const writeEvent = (event: GenerateGameStreamEvent) => {
+        if (closed || res.writableEnded) return;
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      };
+
+      const totalStart = performance.now();
+      const directorModelId = providers.getVisionModel();
+      const builderModelId = providers.getBuilderModel ? providers.getBuilderModel() : directorModelId;
+
+      // Stage 1: Game Director
+      let concept: ReturnType<typeof validateAndSanitizeGameConcept>;
+      let directedModel = directorModelId;
+      try {
+        writeEvent({
+          type: 'status',
+          stage: 'director',
+          message: 'Claude Game Director is studying your image…',
+          progress: 12,
+        });
+
+        const directorStart = performance.now();
+        if (!providers.directGameConcept) {
+          throw new Error('Game Director provider is not configured.');
+        }
+        const directed = await providers.directGameConcept({
+          imageBase64,
+          mimeType,
+          filters,
+          sceneHint,
+        });
+        concept = validateAndSanitizeGameConcept(directed.raw, filters);
+        directedModel = directed.model;
+        const directorLatencyMs = Math.max(1, Math.round(performance.now() - directorStart));
+
+        writeEvent({
+          type: 'concept',
+          concept,
+          model: directed.model,
+          source: directed.source,
+          latencyMs: directorLatencyMs,
+        });
+      } catch (error) {
+        const err = (error && typeof error === 'object' ? error : {}) as UpstreamErrorMeta;
+        const cleanMsg = extractCleanUpstreamMessage(err);
+        const upstreamStatus = typeof err.status === 'number' ? err.status : undefined;
+        console.error(
+          `[POST /api/generate-game] Stage 1 Game Director error (model=${directorModelId}, status=${upstreamStatus ?? 'n/a'}): ${cleanMsg}`,
+        );
+        writeEvent({
+          type: 'error',
+          code: err.code === 'MISSING_ANTHROPIC_KEY' ? 'MISSING_ANTHROPIC_KEY' : 'CLAUDE_DIRECTOR_FAILED',
+          error:
+            err.code === 'MISSING_ANTHROPIC_KEY'
+              ? 'Server is missing ANTHROPIC_API_KEY configuration. Add ANTHROPIC_API_KEY to .env or enable MOCK_APIS=1.'
+              : upstreamStatus === 401
+                ? 'Anthropic API key is invalid or unauthorized (upstream 401). Check ANTHROPIC_API_KEY in .env.'
+                : upstreamStatus === 429
+                  ? 'Anthropic API rate limit exceeded (upstream 429). Please wait a moment and try again.'
+                  : `Game Director failed for model "${directorModelId}". ${cleanMsg.slice(0, 180)}`,
+          ...(upstreamStatus !== undefined ? { upstreamStatus } : {}),
+          model: directorModelId,
+        });
+        if (!res.writableEnded) res.end();
+        return undefined;
+      }
+
+      // Stage 2: Game Builder (with guarded template fallback)
+      writeEvent({
+        type: 'status',
+        stage: 'builder',
+        message: `Building "${concept.title}" (${concept.genre.replace(/_/g, ' ')})…`,
+        progress: 35,
+      });
+
+      let finalHtml = '';
+      let finalSource: 'claude' | 'template' | 'mock' = mockApis ? 'mock' : 'claude';
+      let fallbackUsed = false;
+      let templateId: ReturnType<typeof buildTemplateGameForConcept>['templateId'] | undefined;
+      let usedBuilderModel = builderModelId;
+
+      try {
+        if (!providers.buildGameHtml) {
+          throw new Error('Game Builder provider is not configured.');
+        }
+        const built = await providers.buildGameHtml({
+          concept,
+          filters,
+          onProgress: ({ chars, estimatedLines }) => {
+            const pct = Math.min(92, 38 + Math.round((chars / 22_000) * 54));
+            writeEvent({
+              type: 'progress',
+              stage: 'builder',
+              chars,
+              estimatedLines,
+              message: `Coding game engine… ~${estimatedLines} lines (${Math.max(1, Math.round(chars / 1024))} KB)`,
+              progress: pct,
+            });
+          },
+        });
+        usedBuilderModel = built.model;
+        finalHtml = assertSafeGameHtml(built.html);
+        finalSource = built.source;
+      } catch (buildErr) {
+        const cleanMsg = extractCleanUpstreamMessage(
+          (buildErr && typeof buildErr === 'object' ? buildErr : {}) as UpstreamErrorMeta,
+        );
+        console.warn(
+          `[POST /api/generate-game] Stage 2 builder failed or returned unsafe HTML; falling back to template (${concept.genre}): ${cleanMsg}`,
+        );
+        try {
+          const fallback = buildFallbackTemplate(concept);
+          finalHtml = assertSafeGameHtml(fallback.html);
+          finalSource = 'template';
+          fallbackUsed = true;
+          templateId = fallback.templateId;
+        } catch (fallbackErr) {
+          const fallbackMsg = extractCleanUpstreamMessage(
+            (fallbackErr && typeof fallbackErr === 'object' ? fallbackErr : {}) as UpstreamErrorMeta,
+          );
+          console.error(
+            `[POST /api/generate-game] Stage 2 builder AND template fallback failed (model=${usedBuilderModel}): ${fallbackMsg}`,
+          );
+          writeEvent({
+            type: 'error',
+            code: 'CLAUDE_BUILDER_FAILED',
+            error: `Game Builder failed and template fallback could not be validated. ${fallbackMsg.slice(0, 180)}`,
+            model: usedBuilderModel,
+            concept,
+          });
+          if (!res.writableEnded) res.end();
+          return undefined;
+        }
+      }
+
+      writeEvent({
+        type: 'status',
+        stage: 'sanitizing',
+        message: 'Verifying sandbox safety & launching game…',
+        progress: 96,
+      });
+
+      const totalLatencyMs = Math.max(1, Math.round(performance.now() - totalStart));
+      writeEvent({
+        type: 'complete',
+        concept,
+        html: finalHtml,
+        source: finalSource,
+        fallbackUsed,
+        directorModel: directedModel,
+        builderModel: usedBuilderModel,
+        totalLatencyMs,
+        ...(templateId ? { templateId } : {}),
+      });
+      if (!res.writableEnded) res.end();
+      return undefined;
+    },
+  );
+
+  app.post(
+    '/api/repair-game',
+    ...analyzeGuard,
+    repairJsonParser,
+    async (req: Request, res: Response) => {
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
+      }
+
+      if (typeof body.html !== 'string' || !body.html.trim()) {
+        return sendApiError(
+          res,
+          400,
+          'MISSING_HTML',
+          'Field "html" is required and must be a non-empty string.',
+        );
+      }
+
+      if (typeof body.error !== 'string' || !body.error.trim()) {
+        return sendApiError(
+          res,
+          400,
+          'MISSING_ERROR',
+          'Field "error" is required and must describe the boot or runtime error.',
+        );
+      }
+
+      const filters = sanitizeGameFilters(body.filters);
+      const concept = validateAndSanitizeGameConcept(body.concept, filters);
+      const startedAt = performance.now();
+
+      const sendTemplateFallback = () => {
+        try {
+          const fallback = buildFallbackTemplate(concept);
+          const payload: RepairGameResponse = {
+            html: assertSafeGameHtml(fallback.html),
+            source: 'template',
+            latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
+            fallbackUsed: true,
+            templateId: fallback.templateId,
+          };
+          return res.json(payload);
+        } catch (fallbackErr) {
+          const fallbackMsg = extractCleanUpstreamMessage(
+            (fallbackErr && typeof fallbackErr === 'object' ? fallbackErr : {}) as UpstreamErrorMeta,
+          );
+          console.error(
+            `[POST /api/repair-game] Template fallback failed (${concept.genre}): ${fallbackMsg}`,
+          );
+          return sendApiError(
+            res,
+            500,
+            'REPAIR_FALLBACK_FAILED',
+            `Game repair and built-in template fallback both failed. ${fallbackMsg.slice(0, 180)}`,
+          );
+        }
+      };
+
+      if (body.forceTemplate === true) {
+        return sendTemplateFallback();
+      }
+
+      try {
+        if (!providers.repairGameHtml) {
+          throw new Error('Repair provider not configured.');
+        }
+        const repaired = await providers.repairGameHtml({
+          html: body.html,
+          error: body.error,
+          concept,
+          filters,
+        });
+        const safeHtml = assertSafeGameHtml(repaired.html);
+        const payload: RepairGameResponse = {
+          html: safeHtml,
+          model: repaired.model,
+          source: repaired.source,
+          latencyMs: Math.max(1, Math.round(performance.now() - startedAt)),
+          fallbackUsed: false,
+        };
+        return res.json(payload);
+      } catch (err) {
+        const cleanMsg = extractCleanUpstreamMessage(
+          (err && typeof err === 'object' ? err : {}) as UpstreamErrorMeta,
+        );
+        console.warn(
+          `[POST /api/repair-game] Repair pass failed; falling back to template (${concept.genre}): ${cleanMsg}`,
+        );
+        return sendTemplateFallback();
+      }
+    },
+  );
 
   if (options.serveStatic ?? process.env.NODE_ENV === 'production') {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
