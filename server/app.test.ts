@@ -66,6 +66,7 @@ describe('Claude AI provider helpers & CORS policy', () => {
     expect(createMock).toHaveBeenCalledTimes(1);
     const firstParams = createMock.mock.calls[0][0];
     expect(firstParams.tool_choice).toEqual({ type: 'auto' });
+    expect(firstParams.temperature).toBeUndefined();
 
     // Now test automatic plain-JSON retry if a model rejects tool_choice with 400
     const retryCreateMock = vi
@@ -595,7 +596,9 @@ describe('Express Shared API routes (Claude API)', () => {
       expect(rCreditModel.body.error).not.toMatch(/was not found/i);
 
       const badParamWithModelErr = Object.assign(
-        new Error('invalid_request_error: max_tokens invalid for model: claude-sonnet-5-5'),
+        new Error(
+          '400 {"type":"error","error":{"type":"invalid_request_error","message":"max_tokens invalid for model: claude-sonnet-5-5"}}',
+        ),
         { status: 400 },
       );
       const rBadParamModel = await request(makeErrorApp(badParamWithModelErr))
@@ -605,6 +608,7 @@ describe('Express Shared API routes (Claude API)', () => {
       expect(rBadParamModel.body.upstreamStatus).toBe(400);
       expect(rBadParamModel.body.error).toMatch(/rejected the request \(upstream 400\)/i);
       expect(rBadParamModel.body.error).not.toMatch(/was not found/i);
+      expect(rBadParamModel.body.details).toBe('max_tokens invalid for model: claude-sonnet-5-5');
 
       consoleErrorSpy.mockRestore();
     });

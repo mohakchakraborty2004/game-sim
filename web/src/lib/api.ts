@@ -32,8 +32,12 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   const data = (await response.json().catch(() => null)) as T | ApiErrorResponse | null;
   if (!response.ok) {
     const err = data as ApiErrorResponse | null;
+    const baseMsg = err?.error || `Request failed with status ${response.status}`;
+    const fullMsg = err?.details && !baseMsg.includes(err.details)
+      ? `${baseMsg} Details: ${err.details}`
+      : baseMsg;
     throw new ApiClientError(
-      err?.error || `Request failed with status ${response.status}`,
+      fullMsg,
       response.status,
       err?.code || 'HTTP_ERROR',
       err?.upstreamStatus,

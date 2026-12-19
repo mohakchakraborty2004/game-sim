@@ -114,7 +114,31 @@ function estimateDecodedBase64Bytes(base64: string): number {
 }
 
 function redactSecrets(text: string): string {
-  return text.replace(/sk-ant-[A-Za-z0-9_-]+/gi, '[REDACTED_KEY]');
+  return text
+    .replace(/sk-ant-[A-Za-z0-9_-]+/gi, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]');
+}
+
+function extractCleanUpstreamMessage(err: UpstreamErrorMeta): string {
+  const direct = err.error?.error?.message || err.error?.message;
+  if (direct) return redactSecrets(String(direct));
+
+  const raw = String(err.message || 'Unknown upstream error');
+  // Anthropic SDK often formats message as `400 {"type":"error","error":{"type":"...","message":"..."}}`
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as {
+        error?: { message?: string };
+        message?: string;
+      };
+      const inner = parsed.error?.message || parsed.message;
+      if (inner) return redactSecrets(String(inner));
+    } catch {
+      // fall through
+    }
+  }
+  return redactSecrets(raw);
 }
 
 interface UpstreamErrorMeta {
@@ -149,11 +173,7 @@ function sendUpstreamError(
     );
   }
 
-  const rawMsg = redactSecrets(
-    String(
-      err.error?.error?.message || err.error?.message || err.message || 'Unknown upstream error',
-    ),
-  );
+  const rawMsg = extractCleanUpstreamMessage(err);
   const upstreamType = err.error?.error?.type || err.error?.type || err.name;
   const upstreamStatus = typeof err.status === 'number' ? err.status : undefined;
 
@@ -217,7 +237,12 @@ function sendUpstreamError(
       clientMessage =
         'Image was rejected by Claude Vision as too large or unsupported (upstream 400). Try a smaller photo or JPEG/PNG.';
     }
-    return sendApiError(res, 502, code, clientMessage, { upstreamStatus: 400, model });
+    const safeDetails = rawMsg.slice(0, 220);
+    return sendApiError(res, 502, code, clientMessage, {
+      upstreamStatus: 400,
+      model,
+      details: safeDetails,
+    });
   }
   if (upstreamStatus === 413) {
     return sendApiError(

@@ -45,7 +45,6 @@ const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
     'Emit a playable 2D platformer level blueprint mapped directly onto real-world objects in the image using normalized 0.0-1.0 coordinates.',
   input_schema: {
     type: 'object',
-    additionalProperties: false,
     required: ['themeName', 'palette', 'spawn', 'goal', 'objects'],
     properties: {
       themeName: {
@@ -110,7 +109,6 @@ const MUTATE_RULES_TOOL: Anthropic.Tool = {
     'Emit either { ignored: true } for casual player commentary/filler, or a live JSON rule mutation patch for the running 60fps platformer.',
   input_schema: {
     type: 'object',
-    additionalProperties: false,
     required: ['ignored'],
     properties: {
       ignored: {
@@ -280,7 +278,7 @@ type AnthropicClientLike = Pick<Anthropic, 'messages'>;
 function isToolChoiceUnsupportedError(error: unknown): boolean {
   const err = error as { status?: number; message?: string } | null;
   if (!err || err.status !== 400) return false;
-  return /tool_choice|tools?.*not supported/i.test(String(err.message || ''));
+  return /tool_choice|tools?.*not supported|input_schema/i.test(String(err.message || ''));
 }
 
 async function runStructuredMessage(
@@ -348,7 +346,6 @@ export function createLiveAiProviders(
       const raw = await runStructuredMessage(client, LEVEL_BLUEPRINT_TOOL, {
         model,
         max_tokens: 1800,
-        temperature: 0.35,
         system: CLAUDE_VISION_SYSTEM_PROMPT,
         messages: [
           {
@@ -391,7 +388,6 @@ export function createLiveAiProviders(
       const raw = await runStructuredMessage(client, MUTATE_RULES_TOOL, {
         model,
         max_tokens: 512,
-        temperature: 0.2,
         system: buildClaudeMutationSystemPrompt(),
         messages: [
           {
