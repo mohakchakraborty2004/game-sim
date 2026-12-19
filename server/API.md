@@ -65,7 +65,7 @@ Returns server readiness, active model IDs, and whether mock mode is enabled.
 
 ### 2. `POST /api/analyze-scene`
 
-Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, forced tool use `emit_level_blueprint` + defensive JSON fence stripping + playability guardrails) and returns a playable 2D platformer level blueprint with normalized `[0.0, 1.0]` coordinates.
+Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, structured tool use with `tool_choice: "auto"` + JSON-only retry fallback + defensive markdown fence stripping + playability guardrails) and returns a playable 2D platformer level blueprint with normalized `[0.0, 1.0]` coordinates.
 
 **Request JSON Body (Form A — Data URL):**
 ```json
@@ -133,7 +133,7 @@ Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, forced
 
 ### 3. `POST /api/mutate-rules`
 
-Evaluates a spoken or typed phrase against the current `gameRules` and `objects` via Claude (`CLAUDE_MUTATION_MODEL`, forced tool use `emit_rule_mutation` + physics range clamping) and returns either `{ "ignored": true }` for casual filler or a hot-applicable mutation patch.
+Evaluates a spoken or typed phrase against the current `gameRules` and `objects` via Claude (`CLAUDE_MUTATION_MODEL`, structured tool use with `tool_choice: "auto"` + JSON-only retry fallback + physics range clamping) and returns either `{ "ignored": true }` for casual filler or a hot-applicable mutation patch.
 
 **Request JSON Body (`MutateRulesRequest`):**
 ```json
