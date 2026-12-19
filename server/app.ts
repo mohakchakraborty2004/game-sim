@@ -22,7 +22,12 @@ import {
   type AiProviders,
   type SupportedImageMediaType,
 } from './aiClients.js';
-import { ImageTooLargeError, prepareImageForClaude } from './imageOptimize.js';
+import {
+  CLAUDE_MAX_IMAGE_BYTES,
+  ImageTooLargeError,
+  InvalidImageError,
+  prepareImageForClaude,
+} from './imageOptimize.js';
 import { buildMockMutation, buildMockSceneBlueprint } from './mockAi.js';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -578,15 +583,30 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const startedAt = performance.now();
     try {
-      const prepared = await prepareImageForClaude(parsed.data.imageBase64, parsed.data.mimeType);
-      if (prepared.resized) {
-        console.log(
-          `[POST /api/analyze-scene] Auto-downscaled image ${(prepared.originalBytes / (1024 * 1024)).toFixed(2)}MB -> ${(prepared.finalBytes / (1024 * 1024)).toFixed(2)}MB (${prepared.width ?? '?'}x${prepared.height ?? '?'}, ${prepared.mimeType})`,
-        );
+      let imageBase64 = parsed.data.imageBase64;
+      let mimeType = parsed.data.mimeType;
+
+      if (mockApis) {
+        // Skip sharp CPU work in MOCK_APIS mode while still guarding against oversized payloads
+        if (estimateDecodedBase64Bytes(imageBase64) > CLAUDE_MAX_IMAGE_BYTES) {
+          throw new ImageTooLargeError(
+            "Image exceeds Anthropic's 5MB per-image size limit.",
+          );
+        }
+      } else {
+        const prepared = await prepareImageForClaude(imageBase64, mimeType);
+        imageBase64 = prepared.imageBase64;
+        mimeType = prepared.mimeType;
+        if (prepared.resized) {
+          console.log(
+            `[POST /api/analyze-scene] Auto-downscaled image ${(prepared.originalBytes / (1024 * 1024)).toFixed(2)}MB -> ${(prepared.finalBytes / (1024 * 1024)).toFixed(2)}MB (${prepared.width ?? '?'}x${prepared.height ?? '?'}, ${prepared.mimeType})`,
+          );
+        }
       }
+
       const { raw, model, source } = await providers.analyzeScene({
-        imageBase64: prepared.imageBase64,
-        mimeType: prepared.mimeType,
+        imageBase64,
+        mimeType,
         sceneHint,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -595,6 +615,9 @@ export function createApp(options: CreateAppOptions = {}) {
     } catch (error) {
       if (error instanceof ImageTooLargeError) {
         return sendApiError(res, 413, error.code, error.message);
+      }
+      if (error instanceof InvalidImageError) {
+        return sendApiError(res, 400, error.code, error.message);
       }
       return sendUpstreamError(
         res,
