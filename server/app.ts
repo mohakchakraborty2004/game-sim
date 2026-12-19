@@ -5,13 +5,16 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors, { type CorsOptions } from 'cors';
 import { rateLimit } from 'express-rate-limit';
 import {
+  CAPTURE_MODES,
   GAME_ROLES,
   type ApiErrorResponse,
+  type CaptureMode,
   type CompactObjectSummary,
   type GameRole,
   type GameRules,
   type HealthResponse,
 } from '../shared/types.js';
+import { sanitizeStrokes } from '../shared/geometry.js';
 import {
   enforceLevelGuardrails,
   sanitizeGameRules,
@@ -534,9 +537,9 @@ export function createApp(options: CreateAppOptions = {}) {
         isClaudeConfigured: () => liveProviders.isClaudeConfigured(),
         getVisionModel: () => liveProviders.getVisionModel(),
         getMutationModel: () => liveProviders.getMutationModel(),
-        async analyzeScene({ sceneHint }) {
+        async analyzeScene({ sceneHint, strokes }) {
           return {
-            raw: buildMockSceneBlueprint(sceneHint),
+            raw: buildMockSceneBlueprint(sceneHint, strokes),
             model: `${liveProviders.getVisionModel()} (mock)`,
             source: 'mock',
           };
@@ -605,6 +608,14 @@ export function createApp(options: CreateAppOptions = {}) {
 
     const sceneHint =
       typeof body.sceneHint === 'string' ? body.sceneHint.trim().slice(0, 200) : undefined;
+    const strokes = body.strokes !== undefined ? sanitizeStrokes(body.strokes) : undefined;
+    const captureMode: CaptureMode | undefined =
+      typeof body.captureMode === 'string' &&
+      (CAPTURE_MODES as readonly string[]).includes(body.captureMode)
+        ? (body.captureMode as CaptureMode)
+        : strokes && strokes.length > 0
+          ? 'doodle'
+          : undefined;
 
     const startedAt = performance.now();
     try {
@@ -633,9 +644,14 @@ export function createApp(options: CreateAppOptions = {}) {
         imageBase64,
         mimeType,
         sceneHint,
+        ...(strokes && strokes.length > 0 ? { strokes } : {}),
+        ...(captureMode ? { captureMode } : {}),
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
-      const blueprint = enforceLevelGuardrails(raw, latencyMs, source, model);
+      const blueprint = enforceLevelGuardrails(raw, latencyMs, source, model, {
+        strokes,
+        captureMode,
+      });
       return res.json(blueprint);
     } catch (error) {
       if (error instanceof ImageTooLargeError) {

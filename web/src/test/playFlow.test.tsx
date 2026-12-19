@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { buildMockMutation } from '../../../server/mockAi';
-import { sanitizeMutationResponse } from '../../../shared/guardrails';
+import { buildMockMutation, buildMockSceneBlueprint } from '../../../server/mockAi';
+import { enforceLevelGuardrails, sanitizeMutationResponse } from '../../../shared/guardrails';
 import type { BrowserSpeechRecognition, BrowserSpeechRecognitionEvent } from '../lib/browserSupport';
 
 class MockSpeechRecognition implements BrowserSpeechRecognition {
@@ -135,6 +135,18 @@ describe('End-to-end Snap & Play flow and resource cleanup', () => {
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url.endsWith('/api/analyze-scene')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const raw = buildMockSceneBlueprint(body.sceneHint, body.strokes);
+        const bp = enforceLevelGuardrails(raw, 145, 'mock', 'claude-sonnet-5-5 (mock)', {
+          strokes: body.strokes,
+          captureMode: body.captureMode,
+        });
+        return new Response(JSON.stringify(bp), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       if (url.endsWith('/api/mutate-rules')) {
         const body = JSON.parse(String(init?.body || '{}'));
@@ -273,5 +285,58 @@ describe('End-to-end Snap & Play flow and resource cleanup', () => {
       String(u).endsWith('/api/mutate-rules'),
     ).length;
     expect(afterFinalCalls).toBe(beforeCalls + 1);
+  });
+
+  it('captures vector strokes from Quick Doodle Pad, sends them to /api/analyze-scene, and launches PlayStage with drawn surfaces', async () => {
+    render(<App />);
+
+    // Switch to Quick Doodle Pad tab
+    fireEvent.click(screen.getByRole('button', { name: /quick doodle pad/i }));
+
+    const canvas = document.querySelector('canvas') as HTMLCanvasElement;
+    expect(canvas).toBeTruthy();
+
+    // Mock bounding rect & toDataURL in jsdom
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 960,
+      bottom: 540,
+      width: 960,
+      height: 540,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(canvas, 'toDataURL').mockReturnValue(
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
+
+    // Draw a sloped truck-like stroke across the doodle canvas
+    fireEvent.pointerDown(canvas, { clientX: 120, clientY: 420, pointerId: 1 });
+    fireEvent.pointerMove(canvas, { clientX: 420, clientY: 420, pointerId: 1 });
+    fireEvent.pointerMove(canvas, { clientX: 600, clientY: 220, pointerId: 1 });
+    fireEvent.pointerMove(canvas, { clientX: 780, clientY: 220, pointerId: 1 });
+    fireEvent.pointerUp(canvas, { pointerId: 1 });
+
+    // Submit doodle to /api/analyze-scene
+    const submitBtn = screen.getByRole('button', { name: /capture doodle/i });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+
+    // Verify Play Mode opened with drawn surface count badge
+    const badge = await screen.findByTestId('vision-badge');
+    expect(badge.textContent).toMatch(/surfaces/i);
+    expect(badge.textContent).toMatch(/objects mapped/i);
+
+    // Verify /api/analyze-scene payload contained captured vector strokes & captureMode='doodle'
+    const fetchSpy = vi.mocked(globalThis.fetch);
+    const analyzeCall = fetchSpy.mock.calls.find(([u]) => String(u).endsWith('/api/analyze-scene'));
+    expect(analyzeCall).toBeDefined();
+    const sentBody = JSON.parse(String(analyzeCall?.[1]?.body || '{}'));
+    expect(sentBody.captureMode).toBe('doodle');
+    expect(Array.isArray(sentBody.strokes)).toBe(true);
+    expect(sentBody.strokes.length).toBe(1);
+    expect(sentBody.strokes[0].points.length).toBeGreaterThanOrEqual(4);
   });
 });

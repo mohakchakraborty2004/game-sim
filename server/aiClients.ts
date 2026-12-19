@@ -5,9 +5,12 @@ import {
   FILTER_MODES,
   GAME_ROLES,
   WEATHER_TYPES,
+  type CaptureMode,
   type CompactObjectSummary,
+  type DoodleStroke,
   type GameRules,
 } from '../shared/types.js';
+import { describeStrokesForVisionPrompt } from '../shared/geometry.js';
 import { extractJsonFromText } from '../shared/guardrails.js';
 
 export type SupportedImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
@@ -16,6 +19,8 @@ export interface SceneAnalysisInput {
   imageBase64: string;
   mimeType: SupportedImageMediaType;
   sceneHint?: string;
+  strokes?: DoodleStroke[];
+  captureMode?: CaptureMode;
 }
 
 export interface RuleMutationInput {
@@ -39,17 +44,22 @@ export interface AiProviders {
 export const DEFAULT_CLAUDE_VISION_MODEL = 'claude-sonnet-5-5';
 export const DEFAULT_CLAUDE_MUTATION_MODEL = 'claude-haiku-5-5';
 
-const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
+export const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
   name: 'emit_level_blueprint',
   description:
-    'Emit a playable 2D platformer level blueprint mapped directly onto real-world objects in the image using normalized 0.0-1.0 coordinates.',
+    'Identify what the doodle or photo depicts and emit a playable 2D platformer level blueprint with game elements anchored directly ON the drawn shapes or real objects using normalized 0.0-1.0 coordinates.',
   input_schema: {
     type: 'object',
-    required: ['themeName', 'palette', 'spawn', 'goal', 'objects'],
+    required: ['subject', 'themeName', 'palette', 'spawn', 'goal', 'objects'],
     properties: {
+      subject: {
+        type: 'string',
+        description:
+          'Concise description of what the doodle or photo depicts, e.g. "a pickup truck", "a desk with a coke can and laptop", "a medieval castle", "a skateboarding dinosaur".',
+      },
       themeName: {
         type: 'string',
-        description: 'Punchy 2-4 word arcade stage name inspired by the image.',
+        description: 'Punchy 2-4 word arcade stage name inspired by the depicted subject (e.g. "Turbo Truck Climb", "Coke Can Canyon").',
       },
       palette: {
         type: 'object',
@@ -67,30 +77,67 @@ const LEVEL_BLUEPRINT_TOOL: Anthropic.Tool = {
         type: 'object',
         required: ['x', 'y'],
         properties: {
-          x: { type: 'number', description: 'Normalized X coordinate (0.0 to 1.0)' },
-          y: { type: 'number', description: 'Normalized Y coordinate (0.0 to 1.0)' },
+          x: {
+            type: 'number',
+            description: 'Normalized X coordinate (0.0 to 1.0) on the left side of the drawn structure or leftmost solid object.',
+          },
+          y: {
+            type: 'number',
+            description: 'Normalized Y coordinate (0.0 to 1.0) slightly above a safe walkable surface/stroke.',
+          },
         },
       },
       goal: {
         type: 'object',
         required: ['x', 'y', 'label'],
         properties: {
-          x: { type: 'number', description: 'Normalized X coordinate (0.0 to 1.0)' },
-          y: { type: 'number', description: 'Normalized Y coordinate (0.0 to 1.0)' },
-          label: { type: 'string', description: 'Short label for the goal beacon' },
+          x: {
+            type: 'number',
+            description: 'Normalized X coordinate (0.0 to 1.0) on the highest dramatic point of the drawn structure (e.g. truck cab roof) or top object.',
+          },
+          y: {
+            type: 'number',
+            description: 'Normalized Y coordinate (0.0 to 1.0) right above that highest point.',
+          },
+          label: {
+            type: 'string',
+            description: 'Themed short label for the goal beacon (e.g. "Cab Roof Beacon", "Can Crown").',
+          },
         },
       },
       objects: {
         type: 'array',
-        description: '6 to 11 visible real-world objects with non-overlapping normalized hitboxes.',
+        description:
+          '5 to 11 themed interactive game elements anchored directly ON specific parts of the drawn shapes or visible photo objects (non-overlapping normalized boxes). Never invent generic floating platforms in empty air.',
         items: {
           type: 'object',
-          required: ['id', 'realLabel', 'gameRole', 'gameTagline', 'x', 'y', 'w', 'h', 'color'],
+          required: [
+            'id',
+            'realLabel',
+            'gameRole',
+            'gameTagline',
+            'anchoredPart',
+            'x',
+            'y',
+            'w',
+            'h',
+            'color',
+          ],
           properties: {
             id: { type: 'string' },
-            realLabel: { type: 'string' },
+            realLabel: {
+              type: 'string',
+              description: 'Specific part or object seen in the image (e.g. "Front Wheel", "Rear Bumper", "Coke Can", "Cab Roof").',
+            },
             gameRole: { type: 'string', enum: [...GAME_ROLES] },
-            gameTagline: { type: 'string', description: 'e.g. Coffee Mug → Espresso Trampoline' },
+            gameTagline: {
+              type: 'string',
+              description: 'Themed role tagline e.g. "Front Wheel → Turbo Tire Trampoline" or "Rear Bumper → Exhaust Hazard".',
+            },
+            anchoredPart: {
+              type: 'string',
+              description: 'Exact part of the drawing/photo this element sits on (e.g. "front wheel arch", "truck cab roof", "coke can top rim").',
+            },
             x: { type: 'number' },
             y: { type: 'number' },
             w: { type: 'number' },
@@ -179,16 +226,24 @@ const MUTATE_RULES_TOOL: Anthropic.Tool = {
   },
 };
 
-const CLAUDE_VISION_SYSTEM_PROMPT = `You are a playful arcade level designer for "Snap & Play", a 2D photo-overlay platformer.
-Analyze the provided image (a real-world photo or hand-drawn doodle) and map visible objects into an immediately playable 2D side-view platformer level using NORMALIZED coordinates from 0.0 to 1.0 (origin top-left).
+export const CLAUDE_VISION_SYSTEM_PROMPT = `You are a playful, geometry-aware arcade level designer for "Snap & Play", a 2D platformer where the user's actual drawing or photo IS the playable world.
+Analyze the provided image (a hand-drawn doodle OR a real-world photo) and emit a structured level blueprint in NORMALIZED coordinates from 0.0 to 1.0 (origin top-left).
 
 CRITICAL RULES:
-1. Call the emit_level_blueprint tool with complete, valid structured data (or if replying with text, return ONLY a single raw JSON object matching the emit_level_blueprint schema with no markdown or prose).
-2. Map between 6 and 11 real visible objects from the image with accurate bounding boxes (x, y, w, h in 0.0..1.0) so game hitboxes align DIRECTLY on top of the real objects.
-3. Ensure hitboxes DO NOT OVERLAP each other.
-4. Include at least 3 solid climbable objects (platform / moving_platform / trampoline) creating a fun path from spawn to goal, plus at least 1 collectible and 1 hazard or portal.
-5. Place "spawn" slightly above a safe left/bottom platform, and place "goal" in an exciting reachable spot far from spawn.
-6. Use crisp neon hex colors suitable for dark arcade overlays.`;
+1. IDENTIFY THE SUBJECT FIRST: Determine what the doodle or photo depicts (e.g. "a truck", "a castle", "a desk with a coke can and laptop") and set "subject" and a punchy themed "themeName" matching it.
+2. FOR DOODLES (WHEN DRAWN STROKES ARE PRESENT):
+   - Every drawn stroke in the image is ALREADY turned into solid, walkable/sloped collision geometry by the engine! The player can run across roofs, wheel arches, hills, and ground lines directly on the strokes.
+   - DO NOT invent generic floating platforms ("Launch Ledge", "Bounce Pad", "Mid Bridge", "Goal Ledge") in empty air!
+   - Place "spawn" on the LEFT side of the drawn structure, slightly above a walkable drawn stroke (never inside a hazard).
+   - Place "goal" on the HIGHEST dramatic point of the drawn structure (for example, on top of a truck's cab roof, a castle spire, or a mountain summit), with a themed goal label.
+   - Place 2-4 "collectible" orbs tracing ALONG the drawn strokes (e.g. along the truck bed, hood, or ramp) to guide the player's climb.
+   - Anchor "trampoline", "hazard", "portal", and "moving_platform" elements directly ON specific recognizable parts of the drawing (e.g., wheels → trampolines, bumpers/exhaust/spikes → hazards, headlights/windows → portals, tailgate/elevator → moving_platform), each with a creative themed realLabel, gameTagline, and anchoredPart.
+3. FOR REAL-WORLD PHOTOS (WEBCAM / UPLOAD):
+   - Client-side edge detection extracts major photo contours into walkable surfaces, combined with your mapped object boxes.
+   - Map 5 to 11 real visible objects from the photo (e.g. coke can, desk edge, mug, book stack, monitor, lamp) with tight, accurate bounding boxes (x, y, w, h in 0.0..1.0) aligned DIRECTLY over each real object.
+   - Place "spawn" over a safe left/lower surface and "goal" on a prominent high object far from spawn, ensuring a jumpable climbable path using real photo objects.
+4. NON-OVERLAPPING & REACHABLE: Ensure object bounding boxes do not overlap each other, never place hazards on spawn or goal, and keep every placement reachable by normal platformer jumps.
+5. Call the emit_level_blueprint tool with complete, valid structured data (or if replying with text, return ONLY a single raw JSON object matching the emit_level_blueprint schema with no markdown or prose). Use crisp neon hex colors suitable for dark arcade overlays.`;
 
 function buildClaudeMutationSystemPrompt(): string {
   return `You are the sub-second Live Rule Mutator for "Snap & Play", a 2D platformer running at 60fps.
@@ -336,12 +391,28 @@ export function createLiveAiProviders(
     getVisionModel,
     getMutationModel,
 
-    async analyzeScene({ imageBase64, mimeType, sceneHint }: SceneAnalysisInput) {
+    async analyzeScene({ imageBase64, mimeType, sceneHint, strokes, captureMode }: SceneAnalysisInput) {
       const client = requireClient();
       const model = getVisionModel();
+      const modeLine =
+        captureMode === 'doodle' || (strokes && strokes.length > 0)
+          ? 'Mode: HAND-DRAWN DOODLE (the drawn lines are solid walkable collision geometry; anchor spawn, goal, collectibles, trampolines, hazards, and portals directly ON the drawn parts — do NOT create generic floating ledges).'
+          : captureMode === 'webcam' || captureMode === 'upload'
+            ? 'Mode: REAL-WORLD PHOTO (map tight boxes directly onto real visible objects in the photo so the player walks and jumps across them).'
+            : 'Analyze this scene and map all key interactive objects.';
+
       const hintLine = sceneHint
         ? `Optional context from player: "${sceneHint.slice(0, 180)}".`
-        : 'Analyze this scene and map all key interactive objects.';
+        : '';
+      const strokeSummary = strokes && strokes.length > 0 ? describeStrokesForVisionPrompt(strokes) : '';
+      const promptText = [
+        modeLine,
+        hintLine,
+        strokeSummary,
+        'Call emit_level_blueprint now (or output only raw JSON matching its schema).',
+      ]
+        .filter(Boolean)
+        .join(' ');
 
       const raw = await runStructuredMessage(client, LEVEL_BLUEPRINT_TOOL, {
         model,
@@ -361,7 +432,7 @@ export function createLiveAiProviders(
               },
               {
                 type: 'text',
-                text: `${hintLine} Call emit_level_blueprint now (or output only raw JSON matching its schema).`,
+                text: promptText,
               },
             ],
           },

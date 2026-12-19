@@ -1,5 +1,7 @@
 import type {
   ApiErrorResponse,
+  CaptureMode,
+  DoodleStroke,
   HealthResponse,
   LevelBlueprint,
   MutateRulesRequest,
@@ -59,11 +61,17 @@ export async function analyzeSceneApi(
   imageDataUrl: string,
   sceneHint?: string,
   signal?: AbortSignal,
+  extra?: { strokes?: DoodleStroke[]; captureMode?: CaptureMode },
 ): Promise<LevelBlueprint> {
   const res = await fetch('/api/analyze-scene', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ image: imageDataUrl, ...(sceneHint ? { sceneHint } : {}) }),
+    body: JSON.stringify({
+      image: imageDataUrl,
+      ...(sceneHint ? { sceneHint } : {}),
+      ...(extra?.strokes && extra.strokes.length > 0 ? { strokes: extra.strokes } : {}),
+      ...(extra?.captureMode ? { captureMode: extra.captureMode } : {}),
+    }),
     signal,
   });
   return parseJsonOrThrow<LevelBlueprint>(res);

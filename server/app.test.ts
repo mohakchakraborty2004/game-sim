@@ -290,6 +290,135 @@ describe('Express Shared API routes (Claude API)', () => {
       expect(typeof res.body.latencyMs).toBe('number');
     });
 
+    it('accepts doodle strokes in POST /api/analyze-scene and returns stroke-backed surfaces without generic floating ledges', async () => {
+      const truckStrokes = [
+        {
+          id: 'road',
+          color: '#22d3ee',
+          width: 0.026,
+          role: 'platform',
+          points: [
+            { x: 0.1, y: 0.84 },
+            { x: 0.88, y: 0.84 },
+          ],
+        },
+        {
+          id: 'cab_roof',
+          color: '#22d3ee',
+          width: 0.026,
+          role: 'platform',
+          points: [
+            { x: 0.2, y: 0.68 },
+            { x: 0.48, y: 0.68 },
+            { x: 0.58, y: 0.42 },
+            { x: 0.78, y: 0.42 },
+          ],
+        },
+        {
+          id: 'wheel_1',
+          color: '#34d399',
+          width: 0.022,
+          role: 'trampoline',
+          points: [
+            { x: 0.24, y: 0.8 },
+            { x: 0.28, y: 0.74 },
+            { x: 0.34, y: 0.74 },
+            { x: 0.38, y: 0.8 },
+            { x: 0.34, y: 0.84 },
+            { x: 0.28, y: 0.84 },
+            { x: 0.24, y: 0.8 },
+          ],
+        },
+      ];
+
+      const res = await request(app)
+        .post('/api/analyze-scene')
+        .send({
+          image: SAMPLE_PNG_DATA_URL,
+          sceneHint: 'Hand-drawn truck doodle',
+          captureMode: 'doodle',
+          strokes: truckStrokes,
+        })
+        .expect(200);
+
+      expect(res.body.geometryMode).toBe('doodle');
+      expect(res.body.subject).toBeTruthy();
+      expect(res.body.strokes).toHaveLength(3);
+      expect(res.body.surfaces.length).toBeGreaterThanOrEqual(5);
+      const labels = res.body.objects.map((o: { realLabel: string }) => o.realLabel);
+      expect(labels).not.toContain('Launch Ledge');
+      expect(labels).not.toContain('Mid Bridge');
+      expect(labels).not.toContain('Goal Ledge');
+      // Spawn should be on the left side, goal near the high cab roof
+      expect(res.body.spawn.x).toBeLessThan(0.3);
+      expect(res.body.goal.y).toBeLessThan(0.45);
+    });
+
+    it('includes stroke geometry summary and subject/anchoredPart tool schema in Claude Vision calls', async () => {
+      const createMock = vi.fn().mockResolvedValueOnce({
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_truck',
+            name: 'emit_level_blueprint',
+            input: {
+              subject: 'a pickup truck',
+              themeName: 'Turbo Truck Run',
+              palette: { accent: '#22d3ee', glow: '#c084fc', backgroundTint: 'rgba(10,14,30,0.4)' },
+              spawn: { x: 0.14, y: 0.74 },
+              goal: { x: 0.7, y: 0.34, label: 'Cab Roof Beacon' },
+              objects: [
+                {
+                  id: 'wheel',
+                  realLabel: 'Front Wheel',
+                  gameRole: 'trampoline',
+                  gameTagline: 'Front Wheel → Turbo Tire',
+                  anchoredPart: 'front wheel',
+                  x: 0.24,
+                  y: 0.74,
+                  w: 0.12,
+                  h: 0.09,
+                  color: '#34d399',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const providers = createLiveAiProviders(
+        { ANTHROPIC_API_KEY: 'sk-ant-test' },
+        () => ({ messages: { create: createMock } }) as unknown as Anthropic,
+      );
+
+      await providers.analyzeScene({
+        imageBase64: SAMPLE_PNG_BASE64,
+        mimeType: 'image/png',
+        captureMode: 'doodle',
+        strokes: [
+          {
+            id: 's1',
+            color: '#22d3ee',
+            width: 0.025,
+            role: 'platform',
+            points: [
+              { x: 0.12, y: 0.8 },
+              { x: 0.72, y: 0.4 },
+            ],
+          },
+        ],
+      });
+
+      const call = createMock.mock.calls[0][0];
+      expect(call.system).toContain('IDENTIFY THE SUBJECT FIRST');
+      expect(call.system).toContain('DO NOT invent generic floating platforms');
+      expect(call.tools[0].input_schema.properties.subject).toBeDefined();
+      expect(call.tools[0].input_schema.properties.objects.items.properties.anchoredPart).toBeDefined();
+      const textBlock = call.messages[0].content.find((c: { type: string }) => c.type === 'text');
+      expect(textBlock.text).toContain('Captured user doodle geometry');
+      expect(textBlock.text).toContain('1 strokes');
+    });
+
     it('returns 503 when ANTHROPIC_API_KEY is missing and MOCK_APIS is off', async () => {
       const noKeyApp = createApp({
         mockApis: false,

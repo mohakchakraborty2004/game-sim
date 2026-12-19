@@ -153,6 +153,36 @@ async function collectTestImages() {
         base64: sampleBase64,
       },
     },
+    {
+      name: 'built-in truck doodle with vector strokes',
+      sceneHint: 'Hand-drawn truck doodle',
+      captureMode: 'doodle',
+      strokes: [
+        {
+          id: 'road',
+          color: '#22d3ee',
+          width: 0.026,
+          role: 'platform',
+          points: [
+            { x: 0.08, y: 0.84 },
+            { x: 0.88, y: 0.84 },
+          ],
+        },
+        {
+          id: 'truck_body',
+          color: '#22d3ee',
+          width: 0.026,
+          role: 'platform',
+          points: [
+            { x: 0.16, y: 0.68 },
+            { x: 0.46, y: 0.68 },
+            { x: 0.58, y: 0.42 },
+            { x: 0.78, y: 0.42 },
+          ],
+        },
+      ],
+      image: `data:image/png;base64,${sampleBase64}`,
+    },
   ];
 
   if (fs.existsSync(TEST_ASSETS_DIR)) {
@@ -205,11 +235,15 @@ async function main() {
       const bp = await postJson('/api/analyze-scene', {
         image: item.image,
         sceneHint: item.sceneHint,
+        ...(item.strokes ? { strokes: item.strokes } : {}),
+        ...(item.captureMode ? { captureMode: item.captureMode } : {}),
       });
       lastBlueprint = bp;
       const labels = bp.objects.map((o) => `${o.realLabel} (${o.gameRole})`).join(', ');
+      const surfaceInfo = bp.surfaces?.length ? ` · ${bp.surfaces.length} surfaces` : '';
+      const subjectInfo = bp.subject ? ` [${bp.subject}]` : '';
       console.log(
-        `   ✓ ${item.name}: "${bp.themeName}" · ${bp.objects.length} objects · ${bp.latencyMs}ms · model=${bp.model}`,
+        `   ✓ ${item.name}: "${bp.themeName}"${subjectInfo} · ${bp.objects.length} objects${surfaceInfo} · ${bp.latencyMs}ms · model=${bp.model}`,
       );
       console.log(`     objects: ${labels}`);
     }

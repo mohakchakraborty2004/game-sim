@@ -6,24 +6,23 @@
 
 - **`server/`** — Shared Express + TypeScript backend consumed by both `web/` and the mobile/Expo app (`app/`). Binds `0.0.0.0` on port `8787` (default) with CORS enabled for localhost, LAN IPv4/mDNS, and Expo origins. See **[`server/API.md`](server/API.md)** for the full HTTP contract.
 - **`web/`** — Vite + React + TypeScript + Tailwind CSS desktop/browser frontend (`http://localhost:5173`, proxying `/api` to `http://localhost:8787`).
-- **`shared/`** — Shared TypeScript types (`shared/types.ts`) and defensive JSON / playability / physics guardrails (`shared/guardrails.ts`).
+- **`shared/`** — Shared TypeScript types (`shared/types.ts`), stroke-to-collider & jump-arc reachability geometry (`shared/geometry.ts`), and defensive JSON / playability / physics guardrails (`shared/guardrails.ts`).
 - **`scripts/e2e.mjs`** — Node E2E verification script that posts built-in sample images plus any images in `test-assets/` to `/api/analyze-scene` and runs a sequence of filler + mutation phrases against `/api/mutate-rules`.
 - **`test-assets/`** — Drop real test photos or doodles here (e.g., coke can photo, hand-drawn doodle) to exercise them automatically with `npm run e2e`.
 
 ## Features
 
 - **3 Capture Modes + Built-In Sample Scenes**
-  - **Webcam Snapshot** with live preview, mirror toggle, and instant capture.
-  - **Upload / Drag-and-Drop Photo** supporting PNG, JPEG, and WebP.
-  - **Quick Doodle Pad** with color-coded role pens (Platform, Spring, Hazard, Portal, Star, Eraser) and undo.
+  - **Webcam Snapshot** with live preview, mirror toggle, instant capture, and client-side edge/contour extraction so real objects in the photo become walkable surfaces.
+  - **Upload / Drag-and-Drop Photo** supporting PNG, JPEG, and WebP with client-side contour extraction combined with Claude's mapped object boxes.
+  - **Quick Doodle Pad** with color-coded role pens (Platform, Spring, Hazard, Portal, Star, stroke-aware Eraser) and undo. Captures both the PNG and normalized vector polylines so every stroke you draw becomes a glowing, sloped, walkable surface in the engine.
   - **3 Built-In Sample Scenes** (*Messy Desk*, *Hand-Drawn Level*, *Neon Arcade Shelf*) so the demo works immediately even without a camera or API key.
-- **Claude Vision → Aligned Level Blueprint (`POST /api/analyze-scene`)**
-  - Accepts `{ image: dataURL }` or `{ image: { mediaType, base64 } }` (plus optional `sceneHint`).
-  - Uses Anthropic's official `@anthropic-ai/sdk` with `CLAUDE_VISION_MODEL` (default `claude-sonnet-5-5`) and forced tool use (`emit_level_blueprint`) for structured JSON output (plus defensive markdown fence stripping).
-  - Maps real visible objects into normalized `[0.0, 1.0]` bounding boxes directly over the photo (`platform`, `trampoline`, `hazard`, `portal`, `collectible`, `moving_platform`).
-  - Enforces playability guardrails: valid spawn, reachable goal, ≥ 5 interactive objects, and non-overlapping hitboxes, plus server-measured `latencyMs` (`Claude Vision · 1.6s · 8 objects mapped`).
-- **60fps Photo-Overlay 2D Canvas Engine**
-  - Renders the original photo/doodle with toggleable stylization filters (**Original**, **Neon Blueprint**, **Arcade Dim**).
+- **Claude Vision → Geometry-Anchored Level Blueprint (`POST /api/analyze-scene`)**
+  - Accepts `{ image: dataURL }` or `{ image: { mediaType, base64 } }` plus optional `sceneHint`, `captureMode`, and normalized doodle `strokes`.
+  - Uses Anthropic's official `@anthropic-ai/sdk` with `CLAUDE_VISION_MODEL` (default `claude-sonnet-5-5`) and structured tool use (`emit_level_blueprint`) to identify what the drawing/photo depicts (`subject`) and anchor spawn, goal, collectibles, trampolines, hazards, portals, and moving platforms directly onto the drawn shapes or visible objects (`anchoredPart`).
+  - Converts doodle strokes and extracted photo contours into thick-line `SurfaceSegment` colliders, verifies spawn-to-goal reachability via a parabolic jump-arc BFS (adding minimal helper stepping surfaces only when unreachable), and never injects generic floating platforms over drawn geometry.
+- **60fps Geometry & Photo-Overlay 2D Canvas Engine**
+  - Renders drawn doodles as glowing neon level geometry (with sloped/curved stroke physics for running over roofs, ramps, and wheel arches) and renders real photos with glowing contour ledges and toggleable stylization filters (**Original**, **Neon Blueprint**, **Arcade Dim**).
   - Tight platformer feel: WASD / Arrow keys + Space, coyote time, jump buffering, double/multi-jump, squash-and-stretch character with expressive eyes, particle bursts, mutation shockwaves, weather FX, screen shake, and procedural Web Audio API sound effects (with mute toggle).
 - **Hands-Free Always-On Live Voice Mutations (`POST /api/mutate-rules`)**
   - Continuous browser `SpeechRecognition` activates automatically in Play Mode so both hands stay on WASD / Arrow keys.

@@ -67,11 +67,25 @@ Returns server readiness, active model IDs, and whether mock mode is enabled.
 
 Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, structured tool use with `tool_choice: "auto"` + JSON-only retry fallback + defensive markdown fence stripping + playability guardrails) and returns a playable 2D platformer level blueprint with normalized `[0.0, 1.0]` coordinates.
 
-**Request JSON Body (Form A — Data URL):**
+**Request JSON Body (Form A — Data URL + Optional Doodle Strokes):**
 ```json
 {
-  "image": "data:image/jpeg;base64,/9j/4AAQSkZJRg...",
-  "sceneHint": "Optional short context about the scene"
+  "image": "data:image/png;base64,iVBORw0KGgo...",
+  "sceneHint": "Optional short context about the scene",
+  "captureMode": "doodle",
+  "strokes": [
+    {
+      "id": "stroke_1",
+      "color": "#22d3ee",
+      "width": 0.026,
+      "role": "platform",
+      "points": [
+        { "x": 0.12, "y": 0.78 },
+        { "x": 0.45, "y": 0.78 },
+        { "x": 0.62, "y": 0.45 }
+      ]
+    }
+  ]
 }
 ```
 
@@ -82,38 +96,66 @@ Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, struct
     "mediaType": "image/jpeg",
     "base64": "/9j/4AAQSkZJRg..."
   },
-  "sceneHint": "Desk photo from phone camera"
+  "sceneHint": "Desk photo from phone camera",
+  "captureMode": "webcam"
 }
 ```
 
 > Supported `mediaType` values: `image/jpeg` (or `image/jpg`), `image/png`, `image/webp`, `image/gif`.
+> Optional fields: `captureMode` (`"doodle" | "webcam" | "upload" | "sample"`) and `strokes` (array of normalized `0.0..1.0` polylines captured from the doodle canvas). When `strokes` are supplied, the server summarizes the drawn geometry for Claude Vision, converts the strokes into thick-line `SurfaceSegment[]` colliders, snaps drifting objects onto the real strokes, and skips injecting generic floating fallback ledges.
 
 **Response `200 OK` (`LevelBlueprint`):**
 ```json
 {
-  "themeName": "Midnight Studio Desk",
+  "themeName": "Turbo Truck Climb",
+  "subject": "a pickup truck",
+  "geometryMode": "doodle",
   "palette": {
     "accent": "#22d3ee",
     "glow": "#c084fc",
     "backgroundTint": "rgba(8, 12, 28, 0.42)"
   },
   "spawn": { "x": 0.14, "y": 0.68 },
-  "goal": { "x": 0.84, "y": 0.25, "label": "Golden Trophy" },
+  "goal": { "x": 0.72, "y": 0.34, "label": "Cab Roof Beacon" },
   "objects": [
     {
-      "id": "obj_mug",
-      "realLabel": "Coffee Mug",
+      "id": "obj_front_wheel",
+      "realLabel": "Front Wheel",
       "gameRole": "trampoline",
-      "gameTagline": "Coffee Mug → Espresso Trampoline",
-      "x": 0.37,
-      "y": 0.67,
-      "w": 0.1,
-      "h": 0.13,
+      "gameTagline": "Front Wheel → Turbo Bounce Tire",
+      "anchoredPart": "front wheel",
+      "x": 0.25,
+      "y": 0.72,
+      "w": 0.11,
+      "h": 0.09,
       "color": "#34d399",
       "moving": false,
       "shootsLasers": false,
       "bouncyMultiplier": 1.75,
       "dissolveOnTouch": false
+    }
+  ],
+  "strokes": [
+    {
+      "id": "stroke_1",
+      "color": "#22d3ee",
+      "width": 0.026,
+      "role": "platform",
+      "points": [{ "x": 0.12, "y": 0.78 }, { "x": 0.62, "y": 0.45 }]
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "stroke_1_seg_0",
+      "x1": 0.12,
+      "y1": 0.78,
+      "x2": 0.62,
+      "y2": 0.45,
+      "thickness": 0.026,
+      "color": "#22d3ee",
+      "source": "stroke",
+      "kind": "solid",
+      "strokeId": "stroke_1"
     }
   ],
   "latencyMs": 1420,
@@ -123,10 +165,10 @@ Sends a captured photo or doodle to Claude Vision (`CLAUDE_VISION_MODEL`, struct
 ```
 
 **Server-Enforced Playability Guardrails:**
-- All object coordinates `(x, y, w, h)` are normalized to `[0.0, 1.0]`.
+- All object coordinates `(x, y, w, h)` and surface segments `(x1, y1, x2, y2)` are normalized to `[0.0, 1.0]`.
 - Hitboxes are guaranteed non-overlapping.
-- Always returns at least **5 interactive objects** (including climbable solid platforms).
-- `spawn` is placed in safe space away from hazards; `goal` is distinct from `spawn` and reachable.
+- **Doodle / Geometry Mode** (when `strokes` or `surfaces` are present): converts polylines into sloped thick-line `SurfaceSegment` colliders, snaps objects onto drawn shapes (never injecting generic floating ledges), validates spawn/goal against real surfaces, and runs a parabolic jump-arc reachability BFS (adding minimal `source: "helper"` stepping segments only when spawn → goal is otherwise unreachable).
+- **Box-Only / Sample Mode** (when no `strokes`/`surfaces` are provided): guarantees at least **5 interactive objects** (including climbable solid platforms), safe `spawn`, and a distinct reachable `goal`.
 - `gameRole` is strictly one of: `"platform" | "trampoline" | "hazard" | "portal" | "collectible" | "moving_platform"`.
 
 ---
