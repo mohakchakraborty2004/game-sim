@@ -96,8 +96,13 @@ export interface EnemySpawn {
   count: number;
 }
 
+export interface ImageBase64Object {
+  mediaType: string;
+  base64: string;
+}
+
 export interface AnalyzeSceneRequest {
-  imageDataUrl: string;
+  image: string | ImageBase64Object;
   sceneHint?: string;
 }
 
@@ -135,9 +140,19 @@ export interface ApiErrorResponse {
 export interface HealthResponse {
   status: 'ok';
   claudeConfigured: boolean;
+  mockApis: boolean;
   visionModel: string;
   mutationModel: string;
-  mockMode: boolean;
+  models: {
+    vision: {
+      id: string;
+      configured: boolean;
+    };
+    mutation: {
+      id: string;
+      configured: boolean;
+    };
+  };
 }
 
 export const DEFAULT_GAME_RULES: GameRules = {

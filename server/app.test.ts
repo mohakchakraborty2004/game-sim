@@ -2,7 +2,7 @@
 import type Anthropic from '@anthropic-ai/sdk';
 import { describe, expect, it } from 'vitest';
 import request from 'supertest';
-import { createApp } from './app';
+import { createApp, isAllowedCorsOrigin } from './app';
 import {
   createLiveAiProviders,
   DEFAULT_CLAUDE_MUTATION_MODEL,
@@ -12,8 +12,9 @@ import {
 import { DEFAULT_GAME_RULES } from '../shared/types';
 import { boxesOverlap } from '../shared/guardrails';
 
-const SAMPLE_PNG_DATA_URL =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const SAMPLE_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const SAMPLE_PNG_DATA_URL = `data:image/png;base64,${SAMPLE_PNG_BASE64}`;
 
 const SAMPLE_OBJECTS = [
   { id: 'desk_keyboard', realLabel: 'Mechanical Keyboard', gameRole: 'platform' as const },
@@ -21,7 +22,7 @@ const SAMPLE_OBJECTS = [
   { id: 'desk_books', realLabel: 'Book Stack', gameRole: 'platform' as const },
 ];
 
-describe('Claude AI provider helpers', () => {
+describe('Claude AI provider helpers & CORS policy', () => {
   it('reads CLAUDE_VISION_MODEL and CLAUDE_MUTATION_MODEL from env with defaults', () => {
     const defaults = createLiveAiProviders({});
     expect(defaults.getVisionModel()).toBe(DEFAULT_CLAUDE_VISION_MODEL);
@@ -36,6 +37,18 @@ describe('Claude AI provider helpers', () => {
     expect(custom.isClaudeConfigured()).toBe(true);
     expect(custom.getVisionModel()).toBe('claude-sonnet-custom');
     expect(custom.getMutationModel()).toBe('claude-haiku-custom');
+  });
+
+  it('allows CORS for localhost, LAN IPs, Expo origins, and native requests while blocking external hosts', () => {
+    expect(isAllowedCorsOrigin(undefined)).toBe(true);
+    expect(isAllowedCorsOrigin('http://localhost:5173')).toBe(true);
+    expect(isAllowedCorsOrigin('http://127.0.0.1:8081')).toBe(true);
+    expect(isAllowedCorsOrigin('http://192.168.1.42:8081')).toBe(true);
+    expect(isAllowedCorsOrigin('http://10.0.0.15:19006')).toBe(true);
+    expect(isAllowedCorsOrigin('http://172.20.10.3:8081')).toBe(true);
+    expect(isAllowedCorsOrigin('exp://192.168.1.42:8081')).toBe(true);
+    expect(isAllowedCorsOrigin('http://macbook.local:5173')).toBe(true);
+    expect(isAllowedCorsOrigin('https://evil.example.com')).toBe(false);
   });
 
   it('extracts structured payload from tool_use blocks and falls back to fenced JSON text', () => {
@@ -71,34 +84,49 @@ describe('Claude AI provider helpers', () => {
   });
 });
 
-describe('Express API routes (Claude API)', () => {
-  const app = createApp({ mockMode: true, serveStatic: false });
+describe('Express Shared API routes (Claude API)', () => {
+  const app = createApp({ mockApis: true, serveStatic: false });
 
-  it('GET /api/health returns typed Claude status JSON', async () => {
-    const res = await request(app).get('/api/health').expect(200);
+  it('GET /api/health returns typed Claude status & models JSON with LAN CORS headers', async () => {
+    const res = await request(app)
+      .get('/api/health')
+      .set('Origin', 'http://192.168.1.25:8081')
+      .expect(200);
+
+    expect(res.headers['access-control-allow-origin']).toBe('http://192.168.1.25:8081');
     expect(res.body.status).toBe('ok');
     expect(res.body.claudeConfigured).toBe(true);
-    expect(res.body.mockMode).toBe(true);
-    expect(res.body.visionModel).toContain(DEFAULT_CLAUDE_VISION_MODEL);
-    expect(res.body.mutationModel).toContain(DEFAULT_CLAUDE_MUTATION_MODEL);
+    expect(res.body.mockApis).toBe(true);
+    expect(res.body.visionModel).toBe(DEFAULT_CLAUDE_VISION_MODEL);
+    expect(res.body.mutationModel).toBe(DEFAULT_CLAUDE_MUTATION_MODEL);
+    expect(res.body.models).toEqual({
+      vision: { id: DEFAULT_CLAUDE_VISION_MODEL, configured: true },
+      mutation: { id: DEFAULT_CLAUDE_MUTATION_MODEL, configured: true },
+    });
   });
 
   describe('POST /api/analyze-scene', () => {
-    it('rejects missing or invalid imageDataUrl with 400 typed JSON', async () => {
+    it('rejects missing or invalid image payload with 400 typed JSON', async () => {
       const r1 = await request(app).post('/api/analyze-scene').send({}).expect(400);
       expect(r1.body.code).toBe('MISSING_IMAGE');
 
       const r2 = await request(app)
         .post('/api/analyze-scene')
-        .send({ imageDataUrl: 'https://example.com/not-base64.png' })
+        .send({ image: 'https://example.com/not-base64.png' })
         .expect(400);
       expect(r2.body.code).toBe('INVALID_IMAGE_FORMAT');
+
+      const r3 = await request(app)
+        .post('/api/analyze-scene')
+        .send({ image: { mediaType: 'application/pdf', base64: SAMPLE_PNG_BASE64 } })
+        .expect(400);
+      expect(r3.body.code).toBe('UNSUPPORTED_MEDIA_TYPE');
     });
 
-    it('returns guarded LevelBlueprint with latencyMs, model, and non-overlapping normalized objects', async () => {
+    it('accepts { image: dataURL } and returns guarded LevelBlueprint with latencyMs', async () => {
       const res = await request(app)
         .post('/api/analyze-scene')
-        .send({ imageDataUrl: SAMPLE_PNG_DATA_URL, sceneHint: 'Desk photo' })
+        .send({ image: SAMPLE_PNG_DATA_URL, sceneHint: 'Desk photo' })
         .expect(200);
 
       expect(typeof res.body.themeName).toBe('string');
@@ -119,16 +147,30 @@ describe('Express API routes (Claude API)', () => {
       }
     });
 
-    it('returns 503 when ANTHROPIC_API_KEY is missing', async () => {
+    it('accepts { image: { mediaType, base64 } } format for mobile/Expo clients', async () => {
+      const res = await request(app)
+        .post('/api/analyze-scene')
+        .send({
+          image: { mediaType: 'image/png', base64: SAMPLE_PNG_BASE64 },
+          sceneHint: 'Hand-drawn doodle',
+        })
+        .expect(200);
+
+      expect(res.body.themeName).toBe('Sketchbook Arcade');
+      expect(res.body.objects.length).toBeGreaterThanOrEqual(5);
+      expect(typeof res.body.latencyMs).toBe('number');
+    });
+
+    it('returns 503 when ANTHROPIC_API_KEY is missing and MOCK_APIS is off', async () => {
       const noKeyApp = createApp({
-        mockMode: false,
+        mockApis: false,
         serveStatic: false,
         providers: createLiveAiProviders({}),
       });
 
       const r1 = await request(noKeyApp)
         .post('/api/analyze-scene')
-        .send({ imageDataUrl: SAMPLE_PNG_DATA_URL })
+        .send({ image: SAMPLE_PNG_DATA_URL })
         .expect(503);
       expect(r1.body.code).toBe('MISSING_ANTHROPIC_KEY');
 

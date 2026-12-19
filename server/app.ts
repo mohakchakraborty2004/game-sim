@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import cors from 'cors';
+import cors, { type CorsOptions } from 'cors';
 import {
   DEFAULT_GAME_RULES,
   GAME_ROLES,
@@ -20,17 +20,190 @@ import {
 import { buildMockMutation, buildMockSceneBlueprint } from './mockAi.js';
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+const SUPPORTED_MEDIA_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
+const BASE64_BODY_RE = /^[A-Za-z0-9+/=\s]+$/;
 const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10MB binary image
 
 export interface CreateAppOptions {
   providers?: AiProviders;
-  mockMode?: boolean;
+  mockApis?: boolean;
   serveStatic?: boolean;
+}
+
+/**
+ * Permits CORS from any localhost origin, LAN private IPv4/mDNS origin,
+ * Expo/Capacitor mobile origins, and native requests with no Origin header.
+ */
+export function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  if (origin === 'null') return true;
+
+  try {
+    const parsed = new URL(origin);
+    const protocol = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+
+    if (protocol === 'exp:' || protocol === 'capacitor:' || protocol === 'ionic:') {
+      return true;
+    }
+    if (protocol !== 'http:' && protocol !== 'https:') {
+      return false;
+    }
+
+    // Localhost & loopback
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+      return true;
+    }
+
+    // mDNS / local network hostnames
+    if (host.endsWith('.local') || host.endsWith('.lan')) {
+      return true;
+    }
+
+    // RFC 1918 LAN IPv4 ranges: 10.x.x.x, 192.168.x.x, 172.16-31.x.x, 169.254.x.x
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      if (a === 10) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 169 && b === 254) return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isMockApisEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = (env.MOCK_APIS ?? env.MOCK_AI ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
 function sendApiError(res: Response, status: number, code: string, error: string, details?: string) {
   const payload: ApiErrorResponse = { error, code, ...(details ? { details } : {}) };
   res.status(status).json(payload);
+}
+
+interface ParsedImagePayload {
+  mimeType: SupportedImageMediaType;
+  imageBase64: string;
+}
+
+type ParseImageResult =
+  | { ok: true; data: ParsedImagePayload }
+  | { ok: false; status: number; code: string; error: string };
+
+function normalizeMediaType(raw: string): SupportedImageMediaType | null {
+  const lower = raw.trim().toLowerCase();
+  if (!SUPPORTED_MEDIA_TYPES.has(lower)) return null;
+  return (lower === 'image/jpg' ? 'image/jpeg' : lower) as SupportedImageMediaType;
+}
+
+/**
+ * Parses `body.image` (either a base64 data URL string or `{ mediaType, base64 }`)
+ * and also accepts legacy `body.imageDataUrl` for backward compatibility.
+ */
+function parseAnalyzeImageInput(body: Record<string, unknown>): ParseImageResult {
+  const rawImage = body.image ?? body.imageDataUrl;
+  if (rawImage === undefined || rawImage === null || rawImage === '') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_IMAGE',
+      error:
+        'Field "image" is required as a base64 data URL string or { mediaType, base64 } object.',
+    };
+  }
+
+  let mimeType: SupportedImageMediaType | null = null;
+  let imageBase64 = '';
+
+  if (typeof rawImage === 'string') {
+    const match = rawImage.trim().match(DATA_URL_RE);
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_IMAGE_FORMAT',
+        error:
+          'Field "image" string must be a valid base64 data URL (image/png, image/jpeg, image/webp, or image/gif).',
+      };
+    }
+    mimeType = normalizeMediaType(match[1]);
+    imageBase64 = match[2].replace(/\s+/g, '');
+  } else if (typeof rawImage === 'object' && !Array.isArray(rawImage)) {
+    const imgObj = rawImage as Record<string, unknown>;
+    if (typeof imgObj.mediaType !== 'string' || typeof imgObj.base64 !== 'string') {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_IMAGE_OBJECT',
+        error: 'Field "image" object must include string fields "mediaType" and "base64".',
+      };
+    }
+    mimeType = normalizeMediaType(imgObj.mediaType);
+    if (!mimeType) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+        error: 'Field "image.mediaType" must be one of image/png, image/jpeg, image/webp, or image/gif.',
+      };
+    }
+    const stripped = imgObj.base64.trim().replace(/^data:[^;]+;base64,/i, '');
+    if (!BASE64_BODY_RE.test(stripped)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_BASE64',
+        error: 'Field "image.base64" must be a valid base64-encoded string.',
+      };
+    }
+    imageBase64 = stripped.replace(/\s+/g, '');
+  } else {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_IMAGE_FORMAT',
+      error: 'Field "image" must be a base64 data URL string or { mediaType, base64 } object.',
+    };
+  }
+
+  if (!mimeType) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'UNSUPPORTED_MEDIA_TYPE',
+      error: 'Unsupported image media type.',
+    };
+  }
+  if (imageBase64.length < 16) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'EMPTY_IMAGE',
+      error: 'Image payload is too small or empty.',
+    };
+  }
+  if (imageBase64.length > MAX_BASE64_LENGTH) {
+    return {
+      ok: false,
+      status: 413,
+      code: 'IMAGE_TOO_LARGE',
+      error: 'Image exceeds maximum allowed size (10MB).',
+    };
+  }
+
+  return { ok: true, data: { mimeType, imageBase64 } };
 }
 
 function validateCompactObjects(raw: unknown): CompactObjectSummary[] | null {
@@ -75,14 +248,14 @@ function mergeGameRulesForValidation(raw: unknown): GameRules | null {
 
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
-  const mockMode = options.mockMode ?? process.env.MOCK_AI === 'true';
+  const mockApis = options.mockApis ?? isMockApisEnabled(process.env);
   const liveProviders = options.providers ?? createLiveAiProviders(process.env);
 
-  const providers: AiProviders = mockMode
+  const providers: AiProviders = mockApis
     ? {
-        isClaudeConfigured: () => true,
-        getVisionModel: () => `${liveProviders.getVisionModel()} (mock)`,
-        getMutationModel: () => `${liveProviders.getMutationModel()} (mock)`,
+        isClaudeConfigured: () => liveProviders.isClaudeConfigured(),
+        getVisionModel: () => liveProviders.getVisionModel(),
+        getMutationModel: () => liveProviders.getMutationModel(),
         async analyzeScene({ sceneHint }) {
           return {
             raw: buildMockSceneBlueprint(sceneHint),
@@ -100,16 +273,35 @@ export function createApp(options: CreateAppOptions = {}) {
       }
     : liveProviders;
 
-  app.use(cors());
+  const corsOptions: CorsOptions = {
+    origin(origin, callback) {
+      if (isAllowedCorsOrigin(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  };
+
+  app.use(cors(corsOptions));
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const configured = mockApis || providers.isClaudeConfigured();
+    const visionModel = providers.getVisionModel();
+    const mutationModel = providers.getMutationModel();
     const payload: HealthResponse = {
       status: 'ok',
-      claudeConfigured: providers.isClaudeConfigured(),
-      visionModel: providers.getVisionModel(),
-      mutationModel: providers.getMutationModel(),
-      mockMode,
+      claudeConfigured: configured,
+      mockApis,
+      visionModel,
+      mutationModel,
+      models: {
+        vision: { id: visionModel, configured },
+        mutation: { id: mutationModel, configured },
+      },
     };
     res.json(payload);
   });
@@ -120,35 +312,9 @@ export function createApp(options: CreateAppOptions = {}) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
     }
 
-    const imageDataUrl = body.imageDataUrl;
-    if (typeof imageDataUrl !== 'string' || !imageDataUrl.trim()) {
-      return sendApiError(
-        res,
-        400,
-        'MISSING_IMAGE',
-        'Field "imageDataUrl" is required and must be a base64 image data URL.',
-      );
-    }
-
-    const match = imageDataUrl.trim().match(DATA_URL_RE);
-    if (!match) {
-      return sendApiError(
-        res,
-        400,
-        'INVALID_IMAGE_FORMAT',
-        'Field "imageDataUrl" must be a valid base64 data URL (png, jpeg, webp, or gif).',
-      );
-    }
-
-    const rawMime = match[1].toLowerCase();
-    const mimeType: SupportedImageMediaType =
-      rawMime === 'image/jpg' ? 'image/jpeg' : (rawMime as SupportedImageMediaType);
-    const imageBase64 = match[2].replace(/\s+/g, '');
-    if (imageBase64.length < 16) {
-      return sendApiError(res, 400, 'EMPTY_IMAGE', 'Image payload is too small or empty.');
-    }
-    if (imageBase64.length > MAX_BASE64_LENGTH) {
-      return sendApiError(res, 413, 'IMAGE_TOO_LARGE', 'Image exceeds maximum allowed size (10MB).');
+    const parsed = parseAnalyzeImageInput(body);
+    if (!parsed.ok) {
+      return sendApiError(res, parsed.status, parsed.code, parsed.error);
     }
 
     const sceneHint =
@@ -157,8 +323,8 @@ export function createApp(options: CreateAppOptions = {}) {
     const startedAt = performance.now();
     try {
       const { raw, model, source } = await providers.analyzeScene({
-        imageBase64,
-        mimeType,
+        imageBase64: parsed.data.imageBase64,
+        mimeType: parsed.data.mimeType,
         sceneHint,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -246,7 +412,7 @@ export function createApp(options: CreateAppOptions = {}) {
 
   if (options.serveStatic ?? process.env.NODE_ENV === 'production') {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    const distDir = path.resolve(__dirname, '../dist');
+    const distDir = path.resolve(__dirname, '../web/dist');
     app.use(express.static(distDir));
     app.get(/^\/(?!api\/).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
