@@ -283,10 +283,19 @@ describe('VoiceTranscriptCoordinator (debounce + isFinal + dedupe)', () => {
     coord.handleResult('Moon gravity!', true);
     expect(dispatched).toEqual(['moon gravity']);
 
+    // Longer superset final phrase extending an interim fire should NOT be dropped
+    nowMs += 250;
+    coord.handleResult('moon gravity and floor is lava', true);
+    expect(dispatched).toEqual(['moon gravity', 'moon gravity and floor is lava']);
+
     // Distinct new phrase fires immediately on isFinal
     nowMs += 300;
-    coord.handleResult('floor is lava', true);
-    expect(dispatched).toEqual(['moon gravity', 'floor is lava']);
+    coord.handleResult('spawn chasers', true);
+    expect(dispatched).toEqual([
+      'moon gravity',
+      'moon gravity and floor is lava',
+      'spawn chasers',
+    ]);
 
     vi.useRealTimers();
   });

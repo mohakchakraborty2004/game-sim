@@ -66,11 +66,12 @@ export class VoiceTranscriptCoordinator {
     const ts = this.now();
     const hasPrev = this.lastDispatched.norm.length > 0;
     const withinWindow = hasPrev && ts - this.lastDispatched.at < this.dedupeWindowMs;
+    // Suppress exact duplicates or shorter prefixes of what already fired,
+    // but allow longer extended superset phrases (e.g. interim "make the ball bigger"
+    // followed by final "make the ball bigger and red") to dispatch.
     if (
       withinWindow &&
-      (this.lastDispatched.norm === norm ||
-        norm.startsWith(this.lastDispatched.norm) ||
-        this.lastDispatched.norm.startsWith(norm))
+      (this.lastDispatched.norm === norm || this.lastDispatched.norm.startsWith(norm))
     ) {
       return;
     }
