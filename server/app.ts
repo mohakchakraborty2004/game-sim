@@ -190,7 +190,7 @@ function sendUpstreamError(
       { upstreamStatus: 403, model },
     );
   }
-  if (upstreamStatus === 404 || lowerMsg.includes('not_found_error') || lowerMsg.includes('model:')) {
+  if (upstreamStatus === 404 || upstreamType === 'not_found_error') {
     return sendApiError(
       res,
       502,
@@ -205,13 +205,9 @@ function sendUpstreamError(
       clientMessage =
         'Anthropic API credit balance is too low (upstream 400). Check your Anthropic billing settings.';
     } else if (
-      lowerMsg.includes('image') ||
-      lowerMsg.includes('5 mb') ||
-      lowerMsg.includes('5mb') ||
-      lowerMsg.includes('dimension') ||
-      lowerMsg.includes('pixel') ||
-      lowerMsg.includes('media_type') ||
-      lowerMsg.includes('base64')
+      /image\s+(exceeds|is too large|too large|data|could not be processed)|could not process image|invalid image|unsupported image|media_type|base64.*invalid|dimensions.*exceed|5\s*mb/i.test(
+        rawMsg,
+      )
     ) {
       clientMessage =
         'Image was rejected by Claude Vision as too large or unsupported (upstream 400). Try a smaller photo or JPEG/PNG.';
@@ -246,11 +242,9 @@ function sendUpstreamError(
     );
   }
   if (
-    lowerMsg.includes('econnrefused') ||
-    lowerMsg.includes('enotfound') ||
-    lowerMsg.includes('etimedout') ||
-    lowerMsg.includes('timeout') ||
-    lowerMsg.includes('fetch failed')
+    upstreamType === 'APIConnectionError' ||
+    upstreamType === 'APIConnectionTimeoutError' ||
+    /\b(econnrefused|enotfound|etimedout|econnreset)\b|fetch failed/i.test(rawMsg)
   ) {
     return sendApiError(
       res,
@@ -539,8 +533,10 @@ export function createApp(options: CreateAppOptions = {}) {
     allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Secret'],
   };
 
+  const analyzeJsonParser = express.json({ limit: '24mb' });
+  const defaultJsonParser = express.json({ limit: '100kb' });
+
   app.use(cors(corsOptions));
-  app.use(express.json({ limit: '24mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const anthropicKeySet = liveProviders.isClaudeConfigured();
@@ -562,7 +558,11 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json(payload);
   });
 
-  app.post('/api/analyze-scene', ...analyzeGuard, async (req: Request, res: Response) => {
+  app.post(
+    '/api/analyze-scene',
+    ...analyzeGuard,
+    analyzeJsonParser,
+    async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
@@ -607,7 +607,11 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.post('/api/mutate-rules', ...mutateGuard, async (req: Request, res: Response) => {
+  app.post(
+    '/api/mutate-rules',
+    ...mutateGuard,
+    defaultJsonParser,
+    async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendApiError(res, 400, 'INVALID_BODY', 'Request body must be a JSON object.');
