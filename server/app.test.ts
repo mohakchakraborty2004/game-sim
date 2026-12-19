@@ -517,7 +517,69 @@ describe('Express Shared API routes (Claude API)', () => {
         .expect(502);
       expect(rInvalid.body.error).toMatch(/invalid blueprint payload/i);
 
+      // Regression guard: a 400 error mentioning "model: ..." must NOT be misclassified as 404 model not found
+      const creditWithModelErr = Object.assign(
+        new Error('invalid_request_error: Your credit balance is too low for model: claude-sonnet-5-5'),
+        { status: 400 },
+      );
+      const rCreditModel = await request(makeErrorApp(creditWithModelErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(rCreditModel.body.upstreamStatus).toBe(400);
+      expect(rCreditModel.body.error).toMatch(/credit balance is too low/i);
+      expect(rCreditModel.body.error).not.toMatch(/was not found/i);
+
+      const badParamWithModelErr = Object.assign(
+        new Error('invalid_request_error: max_tokens invalid for model: claude-sonnet-5-5'),
+        { status: 400 },
+      );
+      const rBadParamModel = await request(makeErrorApp(badParamWithModelErr))
+        .post('/api/analyze-scene')
+        .send({ image: SAMPLE_PNG_DATA_URL })
+        .expect(502);
+      expect(rBadParamModel.body.upstreamStatus).toBe(400);
+      expect(rBadParamModel.body.error).toMatch(/rejected the request \(upstream 400\)/i);
+      expect(rBadParamModel.body.error).not.toMatch(/was not found/i);
+
       consoleErrorSpy.mockRestore();
+    });
+
+    it('keeps /api/mutate-rules JSON body limit tight (100kb) while /api/analyze-scene accepts large images', async () => {
+      const hugePadding = 'x'.repeat(150_000);
+      const res = await request(app)
+        .post('/api/mutate-rules')
+        .send({
+          phrase: 'zero gravity',
+          gameRules: DEFAULT_GAME_RULES,
+          objects: SAMPLE_OBJECTS,
+          padding: hugePadding,
+        })
+        .expect(413);
+      expect(res.body.code).toBe('PAYLOAD_TOO_LARGE');
+    });
+
+    it('rejects corrupt non-image bytes with 400 INVALID_IMAGE_DATA in live mode before calling Claude', async () => {
+      const providerSpy = vi.fn();
+      const liveApp = createApp({
+        mockApis: false,
+        serveStatic: false,
+        providers: {
+          isClaudeConfigured: () => true,
+          getVisionModel: () => DEFAULT_CLAUDE_VISION_MODEL,
+          getMutationModel: () => DEFAULT_CLAUDE_MUTATION_MODEL,
+          analyzeScene: providerSpy,
+          mutateRules: providerSpy,
+        },
+      });
+
+      const corruptBase64 = Buffer.from('corrupt-bytes-not-a-png-file').toString('base64');
+      const res = await request(liveApp)
+        .post('/api/analyze-scene')
+        .send({ image: { mediaType: 'image/png', base64: corruptBase64 } })
+        .expect(400);
+      expect(res.body.code).toBe('INVALID_IMAGE_DATA');
+      expect(providerSpy).not.toHaveBeenCalled();
     });
 
     it('auto-downscales large artwork images to <=1568px long edge and <5MB before sending to Claude Vision', async () => {
