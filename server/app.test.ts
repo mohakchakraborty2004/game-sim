@@ -41,6 +41,70 @@ describe('Claude AI provider helpers & CORS policy', () => {
     expect(custom.getMutationModel()).toBe('claude-haiku-custom');
   });
 
+  it('sends tool_choice: auto (never forced tool/any) and retries plain JSON if a model rejects tool_choice', async () => {
+    const createMock = vi.fn().mockResolvedValueOnce({
+      content: [
+        {
+          type: 'tool_use',
+          id: 'toolu_opus',
+          name: 'emit_level_blueprint',
+          input: { themeName: 'Opus Desk', objects: [] },
+        },
+      ],
+    });
+
+    const providers = createLiveAiProviders(
+      { ANTHROPIC_API_KEY: 'sk-ant-test', CLAUDE_VISION_MODEL: 'claude-opus-5-5' },
+      () => ({ messages: { create: createMock } }) as unknown as Anthropic,
+    );
+
+    const res1 = await providers.analyzeScene({
+      imageBase64: SAMPLE_PNG_BASE64,
+      mimeType: 'image/png',
+    });
+    expect(res1.model).toBe('claude-opus-5-5');
+    expect(createMock).toHaveBeenCalledTimes(1);
+    const firstParams = createMock.mock.calls[0][0];
+    expect(firstParams.tool_choice).toEqual({ type: 'auto' });
+
+    // Now test automatic plain-JSON retry if a model rejects tool_choice with 400
+    const retryCreateMock = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(
+          new Error('400 invalid_request_error: tool_choice is not supported for this model'),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce({
+        content: [
+          {
+            type: 'text',
+            text: '```json\n{"ignored": false, "rulesPatch": {"floorIsLava": true}, "announcerLine": "LAVA!"}\n```',
+          },
+        ],
+      });
+
+    const retryProviders = createLiveAiProviders(
+      { ANTHROPIC_API_KEY: 'sk-ant-test', CLAUDE_MUTATION_MODEL: 'claude-opus-5-5' },
+      () => ({ messages: { create: retryCreateMock } }) as unknown as Anthropic,
+    );
+
+    const res2 = await retryProviders.mutateRules({
+      phrase: 'floor is lava!',
+      gameRules: DEFAULT_GAME_RULES,
+      objects: SAMPLE_OBJECTS,
+    });
+    expect(retryCreateMock).toHaveBeenCalledTimes(2);
+    expect(retryCreateMock.mock.calls[1][0].tool_choice).toBeUndefined();
+    expect(retryCreateMock.mock.calls[1][0].tools).toBeUndefined();
+    expect(res2.raw).toEqual({
+      ignored: false,
+      rulesPatch: { floorIsLava: true },
+      announcerLine: 'LAVA!',
+    });
+  });
+
   it('allows CORS for localhost, LAN IPs, Expo origins, and native requests while blocking external hosts', () => {
     expect(isAllowedCorsOrigin(undefined)).toBe(true);
     expect(isAllowedCorsOrigin('http://localhost:5173')).toBe(true);

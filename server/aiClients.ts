@@ -185,7 +185,7 @@ const CLAUDE_VISION_SYSTEM_PROMPT = `You are a playful arcade level designer for
 Analyze the provided image (a real-world photo or hand-drawn doodle) and map visible objects into an immediately playable 2D side-view platformer level using NORMALIZED coordinates from 0.0 to 1.0 (origin top-left).
 
 CRITICAL RULES:
-1. Always call the emit_level_blueprint tool with complete, valid structured data.
+1. Call the emit_level_blueprint tool with complete, valid structured data (or if replying with text, return ONLY a single raw JSON object matching the emit_level_blueprint schema with no markdown or prose).
 2. Map between 6 and 11 real visible objects from the image with accurate bounding boxes (x, y, w, h in 0.0..1.0) so game hitboxes align DIRECTLY on top of the real objects.
 3. Ensure hitboxes DO NOT OVERLAP each other.
 4. Include at least 3 solid climbable objects (platform / moving_platform / trampoline) creating a fun path from spawn to goal, plus at least 1 collectible and 1 hazard or portal.
@@ -195,7 +195,7 @@ CRITICAL RULES:
 function buildClaudeMutationSystemPrompt(): string {
   return `You are the sub-second Live Rule Mutator for "Snap & Play", a 2D platformer running at 60fps.
 Players keep their hands on WASD/Arrow keys and speak live commands mid-jump via an ALWAYS-ON microphone.
-Always call the emit_rule_mutation tool.
+Call the emit_rule_mutation tool (or if replying with text, output ONLY raw JSON matching the emit_rule_mutation schema).
 
 RULE 1 — SMART FILLER FILTERING:
 If the spoken transcript is casual commentary, laughter, exclamations, or filler (examples: "whoa", "whoa nice", "oh no", "haha", "nice", "wait a second", "let's go", "oops", "so close", "cool", "what", "um") and NOT a request to change the game/world/physics/objects/enemies/visuals, call emit_rule_mutation with ONLY:
@@ -275,7 +275,49 @@ export function extractStructuredClaudePayload(message: Anthropic.Message, expec
   wrapInvalidOutput('Claude returned no structured tool output or JSON text.');
 }
 
-export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiProviders {
+type AnthropicClientLike = Pick<Anthropic, 'messages'>;
+
+function isToolChoiceUnsupportedError(error: unknown): boolean {
+  const err = error as { status?: number; message?: string } | null;
+  if (!err || err.status !== 400) return false;
+  return /tool_choice|tools?.*not supported/i.test(String(err.message || ''));
+}
+
+async function runStructuredMessage(
+  client: AnthropicClientLike,
+  tool: Anthropic.Tool,
+  baseParams: Omit<Anthropic.MessageCreateParamsNonStreaming, 'tools' | 'tool_choice'>,
+): Promise<unknown> {
+  try {
+    const message = await client.messages.create({
+      ...baseParams,
+      tools: [tool],
+      // Use "auto" rather than forced "tool"/"any" so models like claude-opus-5-5 succeed
+      tool_choice: { type: 'auto' },
+    });
+    return extractStructuredClaudePayload(message, tool.name);
+  } catch (err) {
+    const errWithCode = err as { code?: string };
+    const shouldRetryPlainJson =
+      isToolChoiceUnsupportedError(err) || errWithCode?.code === 'INVALID_MODEL_OUTPUT';
+
+    if (!shouldRetryPlainJson) {
+      throw err;
+    }
+
+    const schemaReminder = `\n\nRespond with ONLY a single valid JSON object matching this JSON Schema (no markdown fences, no commentary):\n${JSON.stringify(tool.input_schema)}`;
+    const fallbackMessage = await client.messages.create({
+      ...baseParams,
+      system: `${typeof baseParams.system === 'string' ? baseParams.system : ''}${schemaReminder}`,
+    });
+    return extractStructuredClaudePayload(fallbackMessage, tool.name);
+  }
+}
+
+export function createLiveAiProviders(
+  env: NodeJS.ProcessEnv = process.env,
+  clientFactory: (apiKey: string) => AnthropicClientLike = (apiKey) => new Anthropic({ apiKey }),
+): AiProviders {
   const getAnthropicKey = () => env.ANTHROPIC_API_KEY?.trim() || '';
   const getVisionModel = () => env.CLAUDE_VISION_MODEL?.trim() || DEFAULT_CLAUDE_VISION_MODEL;
   const getMutationModel = () => env.CLAUDE_MUTATION_MODEL?.trim() || DEFAULT_CLAUDE_MUTATION_MODEL;
@@ -288,7 +330,7 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
       (err as Error & { code?: string; status?: number }).status = 503;
       throw err;
     }
-    return new Anthropic({ apiKey });
+    return clientFactory(apiKey);
   };
 
   return {
@@ -303,13 +345,11 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
         ? `Optional context from player: "${sceneHint.slice(0, 180)}".`
         : 'Analyze this scene and map all key interactive objects.';
 
-      const message = await client.messages.create({
+      const raw = await runStructuredMessage(client, LEVEL_BLUEPRINT_TOOL, {
         model,
         max_tokens: 1800,
         temperature: 0.35,
         system: CLAUDE_VISION_SYSTEM_PROMPT,
-        tools: [LEVEL_BLUEPRINT_TOOL],
-        tool_choice: { type: 'tool', name: LEVEL_BLUEPRINT_TOOL.name },
         messages: [
           {
             role: 'user',
@@ -324,7 +364,7 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
               },
               {
                 type: 'text',
-                text: `${hintLine} Call emit_level_blueprint now.`,
+                text: `${hintLine} Call emit_level_blueprint now (or output only raw JSON matching its schema).`,
               },
             ],
           },
@@ -332,7 +372,7 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
       });
 
       return {
-        raw: extractStructuredClaudePayload(message, LEVEL_BLUEPRINT_TOOL.name),
+        raw,
         model,
         source: 'claude',
       };
@@ -348,13 +388,11 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
         sceneObjects: objects,
       });
 
-      const message = await client.messages.create({
+      const raw = await runStructuredMessage(client, MUTATE_RULES_TOOL, {
         model,
         max_tokens: 512,
         temperature: 0.2,
         system: buildClaudeMutationSystemPrompt(),
-        tools: [MUTATE_RULES_TOOL],
-        tool_choice: { type: 'tool', name: MUTATE_RULES_TOOL.name },
         messages: [
           {
             role: 'user',
@@ -364,7 +402,7 @@ export function createLiveAiProviders(env: NodeJS.ProcessEnv = process.env): AiP
       });
 
       return {
-        raw: extractStructuredClaudePayload(message, MUTATE_RULES_TOOL.name),
+        raw,
         model,
         source: 'claude',
       };
