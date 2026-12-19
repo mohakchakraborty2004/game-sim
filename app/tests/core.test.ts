@@ -97,7 +97,7 @@ function makeTestBlueprint(): LevelBlueprint {
 }
 
 describe('Platform-independent Rules & Mutation Applier', () => {
-  it('applies and clamps both pixel-space and multiplier rules patches', () => {
+  it('applies and clamps absolute pixel-space rules patches without silent rescaling', () => {
     const lowGrav = applyRulesPatch(DEFAULT_GAME_RULES, {
       gravity: 240,
       floorIsLava: true,
@@ -107,14 +107,14 @@ describe('Platform-independent Rules & Mutation Applier', () => {
     expect(lowGrav.floorIsLava).toBe(true);
     expect(lowGrav.maxJumps).toBe(4);
 
-    // Multiplier-style patch (0.5x gravity) and extreme clamping
+    // Out-of-range low and high values clamp strictly to RULE_BOUNDS (no silent multiplier rescaling)
     const clamped = applyRulesPatch(DEFAULT_GAME_RULES, {
-      gravity: 0.5,
+      gravity: 3,
       jumpForce: 99999,
       maxJumps: 99,
       timeScale: 0.01,
     });
-    expect(clamped.gravity).toBeCloseTo(DEFAULT_GAME_RULES.gravity * 0.5, 1);
+    expect(clamped.gravity).toBe(RULE_BOUNDS.gravity.min);
     expect(clamped.jumpForce).toBe(RULE_BOUNDS.jumpForce.max);
     expect(clamped.maxJumps).toBe(RULE_BOUNDS.maxJumps.max);
     expect(clamped.timeScale).toBe(RULE_BOUNDS.timeScale.min);

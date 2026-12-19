@@ -14,6 +14,10 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Applies a partial physics rules patch using absolute pixel-space units matching server/API.md
+ * (gravity in px/s², jumpForce and moveSpeed in px/s) and clamps every field to RULE_BOUNDS.
+ */
 export function applyRulesPatch(
   current: GameRules,
   patch?: Partial<GameRules>
@@ -35,17 +39,8 @@ export function applyRulesPatch(
   for (const key of numericKeys) {
     const val = patch[key];
     if (typeof val === 'number' && Number.isFinite(val)) {
-      // Support both pixel-space values (e.g. gravity=450) and multiplier values (e.g. gravity=0.35)
-      let scaled = val;
-      if (key === 'gravity' && val > 0 && val <= 4) {
-        scaled = DEFAULT_GAME_RULES.gravity * val;
-      } else if (key === 'jumpForce' && val > 0 && val <= 4) {
-        scaled = DEFAULT_GAME_RULES.jumpForce * val;
-      } else if (key === 'moveSpeed' && val > 0 && val <= 4) {
-        scaled = DEFAULT_GAME_RULES.moveSpeed * val;
-      }
       const { min, max } = RULE_BOUNDS[key];
-      const clamped = clamp(scaled, min, max);
+      const clamped = clamp(val, min, max);
       next[key] = key === 'maxJumps' ? Math.round(clamped) : clamped;
     }
   }
