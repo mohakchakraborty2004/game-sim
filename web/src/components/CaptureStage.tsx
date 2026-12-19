@@ -34,7 +34,8 @@ const DOODLE_BRUSHES = [
 export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   const [activeTab, setActiveTab] = useState<InputTab>('webcam');
   const [analyzing, setAnalyzing] = useState(false);
-  const [analyzingLabel, setAnalyzingLabel] = useState('Claude Vision is mapping real-world objects…');
+  const [capturedPreview, setCapturedPreview] = useState<string | null>(null);
+  const [analyzingLabel, setAnalyzingLabel] = useState('Sending capture to Claude API…');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Webcam state
@@ -149,20 +150,29 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     };
   }, []);
 
-  const runClaudeAnalysis = async (rawDataUrl: string, sceneHint?: string, sceneName?: string) => {
+  const runClaudeAnalysis = async (
+    rawDataUrl: string,
+    sceneHint?: string,
+    sceneName?: string,
+    alreadySized = false,
+  ) => {
     setErrorMsg(null);
+    setCapturedPreview(rawDataUrl);
     setAnalyzing(true);
-    setAnalyzingLabel('Claude Vision is detecting objects & aligning hitboxes…');
+    setAnalyzingLabel('Sending image directly to Claude API…');
 
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
-      const normalized = await normalizeImageToDataUrl(rawDataUrl, 1568, 'image/jpeg');
-      const blueprint = await analyzeSceneApi(normalized, sceneHint, controller.signal);
+      const payloadDataUrl = alreadySized
+        ? rawDataUrl
+        : await normalizeImageToDataUrl(rawDataUrl, 1568, 'image/jpeg');
+      const blueprint = await analyzeSceneApi(payloadDataUrl, sceneHint, controller.signal);
       stopCamera();
-      onStartPlay(normalized, blueprint, sceneName || blueprint.themeName);
+      setCapturedPreview(null);
+      onStartPlay(payloadDataUrl, blueprint, sceneName || blueprint.themeName);
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       const msg = (err as Error).message || 'Failed to analyze scene.';
@@ -175,9 +185,12 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   const handleSnapWebcam = () => {
     const video = videoRef.current;
     if (!video || !cameraReady) return;
+    const rawW = video.videoWidth || 960;
+    const rawH = video.videoHeight || 540;
+    const scale = Math.max(rawW, rawH) > 1568 ? 1568 / Math.max(rawW, rawH) : 1;
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 960;
-    canvas.height = video.videoHeight || 540;
+    canvas.width = Math.max(1, Math.round(rawW * scale));
+    canvas.height = Math.max(1, Math.round(rawH * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     if (mirrorCam) {
@@ -186,7 +199,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    void runClaudeAnalysis(dataUrl, 'Webcam snapshot of real-world environment');
+    void runClaudeAnalysis(dataUrl, 'Webcam snapshot of real-world environment', undefined, true);
   };
 
   const handleFileSelected = (file: File | null | undefined) => {
@@ -199,7 +212,10 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setUploadedPreview(reader.result);
+        const dataUrl = reader.result;
+        setUploadedPreview(dataUrl);
+        // Send uploaded photo straight to Claude API immediately
+        void runClaudeAnalysis(dataUrl, 'Uploaded photo converted to 2D platformer');
       }
     };
     reader.readAsDataURL(file);
@@ -273,11 +289,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   const handlePlayDoodle = () => {
     const canvas = doodleCanvasRef.current;
     if (!canvas) return;
+    // Capture the doodle canvas directly as a 960x540 PNG screenshot and send straight to Claude
     const dataUrl = canvas.toDataURL('image/png');
     void runClaudeAnalysis(
       dataUrl,
       'Hand-drawn doodle level: cyan=platforms, green=trampolines, red=hazards, purple=portals, gold=collectibles',
       'Custom Doodle Level',
+      true,
     );
   };
 
@@ -519,7 +537,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Sparkles className="h-4 w-4" />
-                  Analyze with Claude &amp; Play
+                  Send to Claude &amp; Play
                 </button>
               </div>
             </div>
@@ -596,24 +614,37 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Sparkles className="h-4 w-4" />
-                  Play This Doodle
+                  Capture Doodle &amp; Send to Claude
                 </button>
               </div>
             </div>
           )}
         </div>
 
-        {/* Scanning Overlay while Claude Vision Analyzes */}
+        {/* Clean Sending Overlay showing the captured screenshot being sent straight to Claude */}
         {analyzing && (
-          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/85 backdrop-blur-md">
-            <div className="pointer-events-none absolute inset-0 overflow-hidden opacity-40">
-              <div className="animate-scanline h-24 w-full bg-gradient-to-b from-transparent via-cyan-400/50 to-transparent" />
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/90 p-6 backdrop-blur-md">
+            {capturedPreview && (
+              <img
+                src={capturedPreview}
+                alt="Captured frame being sent to Claude"
+                className="mb-4 max-h-[240px] rounded-xl border border-slate-700/80 object-contain shadow-xl"
+              />
+            )}
+            <div className="inline-flex items-center gap-2.5 rounded-full border border-cyan-500/40 bg-slate-900/90 px-4 py-2">
+              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+              <span className="text-sm font-semibold text-white">{analyzingLabel}</span>
             </div>
-            <Loader2 className="h-10 w-10 animate-spin text-cyan-400" />
-            <p className="mt-3 text-sm font-semibold text-white">{analyzingLabel}</p>
-            <p className="mt-1 text-xs text-slate-400">
-              Normalized hitboxes &amp; playability guardrails active
-            </p>
+            <button
+              type="button"
+              onClick={() => {
+                abortRef.current?.abort();
+                setAnalyzing(false);
+              }}
+              className="mt-3 text-xs text-slate-400 underline underline-offset-2 transition hover:text-slate-200"
+            >
+              Cancel
+            </button>
           </div>
         )}
       </div>

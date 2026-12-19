@@ -11,19 +11,6 @@
   }
 }
 
-@keyframes scanline {
-  0% {
-    transform: translateY(-100%);
-  }
-  100% {
-    transform: translateY(100%);
-  }
-}
-
-.animate-scanline {
-  animation: scanline 2.2s linear infinite;
-}
-
 .arcade-grid-bg {
   background-image:
     radial-gradient(circle at 20% 0%, rgba(34, 211, 238, 0.12), transparent 45%),
