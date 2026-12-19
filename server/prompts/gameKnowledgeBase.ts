@@ -10,6 +10,8 @@ import { sanitizeGameFilters } from '../../shared/guardrails.js';
 export interface ShowcaseReference {
   source: string;
   url: string;
+  /** `*` applies across genres; otherwise the reference is injected only for these playbooks. */
+  genreIds: '*' | readonly ConcreteGenre[];
   takeaways: string;
 }
 
@@ -44,34 +46,74 @@ export interface StyleCraftGuide {
  */
 export const SHOWCASE_REFERENCES: readonly ShowcaseReference[] = [
   {
-    source: 'js13kGames',
-    url: 'https://js13kgames.com/',
+    source: 'js13kGames rules',
+    url: 'https://js13kgames.com/rules',
+    genreIds: '*',
     takeaways:
-      'Zero-asset HTML5 Canvas 2D craftsmanship: compact vector/polygon routines, custom AABB/circle micro-physics, fixed-timestep loops, and procedural WebAudio SFX.',
+      'Browser games must work from a self-contained package with no external resources; favor procedural shapes, compact reusable geometry, and synthesized audio that still gives the game a distinct visual and sound identity.',
   },
   {
-    source: 'PICO-8 / itch.io (#pico-8 #arcade #endless)',
-    url: 'https://itch.io/games/tag-pico-8',
+    source: 'PICO-8 official specifications',
+    url: 'https://pico-8.com/',
+    genreIds: '*',
     takeaways:
-      'High-juice micro-arcade loops (PICOHOT, CrossGunr D+, Pigments, EX TERRA): 4-frame hit flashes, directional particle bursts, graze/close-call multipliers, rubber-band pacing, and <1s instant restarts.',
+      'The 128×128 display, 16-color palette, and four sound channels reward a strong focal silhouette, a deliberately limited palette, and a few reusable sound motifs; use those constraints as a style reference, not a literal output limit.',
   },
   {
-    source: 'Poki & CrazyGames',
-    url: 'https://poki.com/',
+    source: 'itch.io PICO-8 game showcase',
+    url: 'https://itch.io/games/released/tag-pico-8',
+    genreIds: '*',
     takeaways:
-      '3-second readability web arcade hits (Subway Surfers, Dino Run, Poor Bunny, Moto X3M): auto-forward momentum, 1-2 inputs, escalating speed curves, and tempting risk-reward pickup lines.',
+      'A broad playable catalog spanning platformers, racing, puzzles, and action games; browse it for compact premises, genre variations, and how limited palettes can still distinguish game worlds.',
   },
   {
-    source: 'Coolmath Games & Newgrounds',
-    url: 'https://www.newgrounds.com/games',
+    source: 'Poki: Subway Surfers',
+    url: 'https://poki.com/en/g/subway-surfers',
+    genreIds: ['endless_runner'],
     takeaways:
-      'Iconic pick-up-and-play reflex styles: Geometry Wars neon swarms, Super Hexagon high-velocity minimalism, Downwell vertical stomp combat, Canabalt rooftop chunk runners, and Jetpack Joyride telegraphed beams.',
+      'An endless forward run built around lane changes, jumping, rolling, coins, and power-ups; escalating speed makes obstacle readability and short recovery-to-restart loops central to the feel.',
   },
   {
-    source: "Lou's Pseudo-3D Page & Jake Gordon's JS Racer",
-    url: 'http://www.extentofthejam.com/pseudo/',
+    source: 'CrazyGames: Moto X3M',
+    url: 'https://www.crazygames.com/game/moto-x3m',
+    genreIds: ['lane_racer', 'endless_runner'],
     takeaways:
-      'Classic OutRun-style 2D canvas pseudo-3D road projection using perspective scale (d / z), painter-algorithm trapezoids, accumulated curve offsets, rumble strips, and Z-scaled roadside sprites.',
+      'A side-view bike game uses ramps, loops, flips, and timed landings to make vehicle control expressive; place hazards so speed and stunt choices trade against clean completion.',
+  },
+  {
+    source: 'Newgrounds: Geometry Arena',
+    url: 'https://www.newgrounds.com/portal/view/590575',
+    genreIds: ['shoot_em_up', 'dodge_survive'],
+    takeaways:
+      'A top-down survival shooter separates movement from aiming, then ties enemy kills and collectible score multipliers into a readable arena loop.',
+  },
+  {
+    source: 'Newgrounds: Geometry Neon Dash',
+    url: 'https://www.newgrounds.com/portal/view/689968',
+    genreIds: ['rhythm_dash'],
+    takeaways:
+      'A geometric rhythm platformer communicates danger through spare neon shapes and builds replay around obstacle timing, collectible stars, and score chasing.',
+  },
+  {
+    source: 'itch.io: CrossGunr D+',
+    url: 'https://aktanedev.itch.io/crossgunr',
+    genreIds: ['shoot_em_up'],
+    takeaways:
+      'A PICO-8 caravan bullet-hell shooter pairs dense dodging with a high-impact EX ability, boss health bars, score comparison, and a restart option close at hand.',
+  },
+  {
+    source: "Jake Gordon's JavaScript Racer: curves",
+    url: 'https://codeincomplete.com/posts/javascript-racer-v2-curves/',
+    genreIds: ['lane_racer'],
+    takeaways:
+      'A practical OutRun-like Canvas road recipe: project near and far road segments to screen space, accumulate curve offsets, and layer roadside sprites by depth; pair with Lou’s pseudo-3D notes for projection fundamentals.',
+  },
+  {
+    source: "Lou's Pseudo-3D Page",
+    url: 'https://www.extentofthejam.com/pseudo/',
+    genreIds: ['lane_racer'],
+    takeaways:
+      'Use perspective scaling and scanline or segment-based road drawing to create a convincing 2D pseudo-3D horizon; keep road edges, lane markers, and roadside objects consistent with the same depth projection.',
   },
 ] as const;
 
@@ -451,7 +493,12 @@ export function buildDirectorKnowledgeBlock(filtersInput?: Partial<GameFilters>)
   );
 
   const sections = [
-    'ARCADE GAME KNOWLEDGE BASE (curated from js13kGames, PICO-8/itch.io, Poki/CrazyGames, Coolmath/Newgrounds & classic coin-ops):',
+    'ARCADE GAME KNOWLEDGE BASE (curated from browser-game showcases and 2D arcade references):',
+    'RESEARCHED SHOWCASE PATTERNS (use these as mechanic and presentation references; invent original characters, names, and scenes):',
+    ...SHOWCASE_REFERENCES.map(
+      (reference) => `- ${reference.source}: ${reference.takeaways} Reference: ${reference.url}`,
+    ),
+    '',
     ...catalogLines,
     'Design principle: pick a specific, inventive sub-archetype that fits the image rather than a generic clone. Design modular fair obstacle patterns, telegraph fast threats, and build a clear risk-reward combo loop.',
   ];
@@ -478,9 +525,16 @@ export function buildBuilderKnowledgeBlock(concept: GameConcept): string {
   const genreGuide = GENRE_PLAYBOOKS[concept.genre];
   const cameraGuide = CAMERA_BLUEPRINTS[concept.cameraView];
   const styleGuide = VISUAL_STYLE_CRAFT[concept.artDirection.graphicsStyle];
+  const relevantReferences = SHOWCASE_REFERENCES.filter(
+    (reference) => reference.genreIds === '*' || reference.genreIds.includes(concept.genre),
+  );
 
   return [
     `GAME BUILDER ENGINEERING PLAYBOOK — ${genreGuide.name.toUpperCase()} (References: ${genreGuide.referenceGames.join(', ')})`,
+    'Use these researched examples for broad mechanics and presentation patterns; keep the game concept original:',
+    ...relevantReferences.map(
+      (reference) => `- ${reference.source}: ${reference.takeaways} (${reference.url})`,
+    ),
     '',
     '1. GENRE PHYSICS & CONTROLS:',
     ...genreGuide.corePhysics.map((line) => `- ${line}`),

@@ -114,6 +114,8 @@ describe('Prompt and filter-to-directive composition', () => {
     const autoDirectorKb = buildDirectorKnowledgeBlock({});
     expect(autoDirectorKb).toContain('js13kGames');
     expect(autoDirectorKb).toContain('PICO-8');
+    expect(autoDirectorKb).toContain('RESEARCHED SHOWCASE PATTERNS');
+    expect(autoDirectorKb).toContain('https://poki.com/en/g/subway-surfers');
     expect(autoDirectorKb).toContain('OutRun');
     expect(autoDirectorKb).toContain('Doodle Jump');
     expect(autoDirectorKb).not.toContain('SELECTED GENRE DEEP REFERENCE');
@@ -132,8 +134,16 @@ describe('Prompt and filter-to-directive composition', () => {
     expect(racerKb).toContain('GAME BUILDER ENGINEERING PLAYBOOK — LANE RACER');
     expect(racerKb).toContain('scale = cameraDepth / z');
     expect(racerKb).toContain('VISUAL STYLE CRAFT (Neon Vector)');
+    expect(racerKb).toContain("Jake Gordon's JavaScript Racer: curves");
+    expect(racerKb).toContain('CrazyGames: Moto X3M');
     expect(racerKb).toContain('DynamicsCompressorNode');
     expect(racerKb).not.toContain('Doodle Jump');
+
+    const shooterConcept = buildMockGameConcept({ genre: 'shoot_em_up' });
+    const shooterKb = buildBuilderKnowledgeBlock(shooterConcept);
+    expect(shooterKb).toContain('Newgrounds: Geometry Arena');
+    expect(shooterKb).toContain('itch.io: CrossGunr D+');
+    expect(shooterKb).not.toContain('CrazyGames: Moto X3M');
 
     const racerBuilder = composeBuilderPrompt(racerConcept, { genre: 'lane_racer' });
     expect(racerBuilder.system).toContain(racerKb);

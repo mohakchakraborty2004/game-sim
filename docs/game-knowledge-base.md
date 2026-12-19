@@ -10,26 +10,31 @@ To keep generated single-file HTML5 Canvas games genuinely responsive, fair, vis
 
 | Showcase | Focus | Key Takeaways Baked into Prompts |
 |---|---|---|
-| **js13kGames** (`js13kgames.com`) | 13 KB zero-asset HTML5 Canvas games | Procedural Canvas 2D vector/polygon rendering, compact AABB/circle micro-physics, fixed-timestep loops, and procedural WebAudio SFX with zero external assets. |
-| **PICO-8 / itch.io** (`#pico-8 #arcade #endless`) | Micro-arcade high-score gems (*PICOHOT*, *CrossGunr D+*, *Pigments*, *EX TERRA*) | The "Juice Triad" (hit flash, directional particles, screen shake), graze/close-call risk-reward multipliers, dynamic difficulty rubber-banding, and sub-second instant restarts. |
-| **Poki & CrazyGames** | Instant browser endless hits (*Subway Surfers*, *Dino Run*, *Poor Bunny*, *Moto X3M*) | 3-second readability, auto-forward momentum, 1–2 inputs, escalating speed curves, and coin/pickup lines that guide players into risk-reward plays. |
-| **Coolmath & Newgrounds** | Iconic reflex & minimalist arcade styles (*Geometry Wars*, *Super Hexagon*, *Downwell*, *Canabalt*, *Jetpack Joyride*) | Neon vector swarm feedback, beat-synced geometric minimalism, vertical stomp combat, modular rooftop chunks, and telegraphed beam attacks. |
-| **Lou's Pseudo-3D Page & Jake Gordon's JS Racer** | Classic *OutRun* 2D canvas pseudo-3D road engines | Perspective scale (`d / z`), back-to-front trapezoid painter's algorithm, accumulated curve offsets, rumble strips, and Z-scaled roadside sprites. |
+| [js13kGames rules](https://js13kgames.com/rules) | Self-contained browser games | No external resources; use procedural shapes, reusable geometry, and synthesized audio to make a distinctive game from compact ingredients. |
+| [PICO-8 specifications](https://pico-8.com/) and [itch.io PICO-8 catalog](https://itch.io/games/released/tag-pico-8) | Tiny-game constraints and a broad playable catalog | Use the 128×128 display, 16-color palette, and four sound channels as inspiration for strong silhouettes and intentional palettes, not as output requirements. Browse the catalog for compact concepts across platform, racing, puzzle, and action games. |
+| [Poki: Subway Surfers](https://poki.com/en/g/subway-surfers) | Endless runner | Lane changes, jumps, rolls, coins, power-ups, speed escalation, clear obstacle reading, and fast run retries. |
+| [CrazyGames: Moto X3M](https://www.crazygames.com/game/moto-x3m) | Side-view stunt racer | Make vehicle control expressive through ramps, loops, flips, and timed landings; balance speed and stunt choices against safe completion. |
+| [Newgrounds: Geometry Arena](https://www.newgrounds.com/portal/view/590575) | Top-down survival shooter | Separate movement from aiming; connect enemy kills and collectible score multipliers to a readable arena loop. |
+| [Newgrounds: Geometry Neon Dash](https://www.newgrounds.com/portal/view/689968) | Geometric rhythm platformer | Use spare neon shapes to mark danger and build replay around obstacle timing, collectibles, and score chasing. |
+| [itch.io: CrossGunr D+](https://aktanedev.itch.io/crossgunr) | PICO-8 caravan bullet-hell shooter | Pair dense dodging with a high-impact ability, boss health bars, score comparison, and a nearby restart option. |
+| [Jake Gordon's JavaScript Racer: curves](https://codeincomplete.com/posts/javascript-racer-v2-curves/) and [Lou's Pseudo-3D Page](https://www.extentofthejam.com/pseudo/) | *OutRun*-style Canvas pseudo-3D roads | Project road segments consistently, accumulate curve offsets, and layer roadside objects by depth. |
 
 ---
 
 ## 2. How Knowledge Is Injected (Keeping Prompts Fast & Focused)
 
 - **Stage 1 — Game Director (`buildDirectorKnowledgeBlock`)**:
+  - Injects the researched showcase takeaways and direct reference links alongside the genre catalog, so the Director can use concrete mechanic and presentation patterns while inventing an original game.
   - Injects a compact catalog of all **8 genres**, their iconic reference games, and multiple **sub-archetypes** (so Claude invents distinct games like an *OutRun* curve racer, *Jetpack Joyride* beam flyer, *Downwell* stomp climber, *Geometry Wars* arena blaster, or *Geometry Dash* beat jumper instead of repetitive clones).
   - If the player selected a specific `Genre` filter, injects the deep reference summary for that exact genre.
 - **Stage 2 — Game Builder (`buildBuilderKnowledgeBlock`)**:
   - Injects **only the targeted playbooks** matching `GAME_CONCEPT`:
-    1. **Genre Engineering Playbook** (`GENRE_PLAYBOOKS[concept.genre]`): physics constants/feel, fair modular procedural spawning rules, signature risk-reward & juice, and pitfalls to avoid.
-    2. **Camera Blueprint** (`CAMERA_BLUEPRINTS[concept.cameraView]`): exact Canvas 2D projection/parallax/scrolling recipe (`side_scroller`, `top_down`, `pseudo_3d_lanes`, `vertical_scroller`).
-    3. **Visual Style Craft Guide** (`VISUAL_STYLE_CRAFT[concept.artDirection.graphicsStyle]`): concrete Canvas 2D rendering recipe + how to composite `window.SNAP_IMAGE` cutouts (`pixel_art_8bit`, `neon_vector`, `your_doodle`, `flat_minimal`, `retro_crt_arcade`, `paper_cutout`).
-    4. **Universal 2D Game-Feel Checklist**: Juice Triad, 30–60ms hitstop, squash & stretch, 0.5–0.7s hazard telegraphing, forgiving hitboxes, instant restarts.
-    5. **Procedural WebAudio Cookbook**: master `DynamicsCompressorNode`, `jsfxr`-style pitch-bent SFX, and optional BPM-locked 16th-note chiptune bassline sequencer.
+    1. **Relevant researched examples**: universal compact-game and PICO-8 guidance plus showcase pages matched to the chosen genre.
+    2. **Genre Engineering Playbook** (`GENRE_PLAYBOOKS[concept.genre]`): physics constants/feel, fair modular procedural spawning rules, signature risk-reward & juice, and pitfalls to avoid.
+    3. **Camera Blueprint** (`CAMERA_BLUEPRINTS[concept.cameraView]`): exact Canvas 2D projection/parallax/scrolling recipe (`side_scroller`, `top_down`, `pseudo_3d_lanes`, `vertical_scroller`).
+    4. **Visual Style Craft Guide** (`VISUAL_STYLE_CRAFT[concept.artDirection.graphicsStyle]`): concrete Canvas 2D rendering recipe + how to composite `window.SNAP_IMAGE` cutouts (`pixel_art_8bit`, `neon_vector`, `your_doodle`, `flat_minimal`, `retro_crt_arcade`, `paper_cutout`).
+    5. **Universal 2D Game-Feel Checklist**: hit feedback, 30–60ms hitstop, squash & stretch, 0.5–0.7s hazard telegraphing, forgiving hitboxes, instant restarts.
+    6. **Procedural WebAudio Cookbook**: master `DynamicsCompressorNode`, pitch-bent SFX, and optional BPM-locked 16th-note chiptune bassline sequencer.
 - **Repair Pass (`composeRepairPrompt`)**:
   - Includes a concise genre physics & pitfalls reminder so bug fixes preserve core gameplay feel.
 
