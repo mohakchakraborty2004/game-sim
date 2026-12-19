@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { buildMockMutation } from '../../server/mockAi';
-import { sanitizeMutationResponse } from '../../shared/guardrails';
+import { buildMockMutation } from '../../../server/mockAi';
+import { sanitizeMutationResponse } from '../../../shared/guardrails';
 import type { BrowserSpeechRecognition, BrowserSpeechRecognitionEvent } from '../lib/browserSupport';
 
 class MockSpeechRecognition implements BrowserSpeechRecognition {
@@ -124,9 +124,13 @@ describe('End-to-end Snap & Play flow and resource cleanup', () => {
           JSON.stringify({
             status: 'ok',
             claudeConfigured: true,
-            visionModel: 'claude-sonnet-5-5 (mock)',
-            mutationModel: 'claude-haiku-5-5 (mock)',
-            mockMode: true,
+            mockApis: true,
+            visionModel: 'claude-sonnet-5-5',
+            mutationModel: 'claude-haiku-5-5',
+            models: {
+              vision: { id: 'claude-sonnet-5-5', configured: true },
+              mutation: { id: 'claude-haiku-5-5', configured: true },
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );

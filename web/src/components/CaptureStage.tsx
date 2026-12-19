@@ -11,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { HealthResponse, LevelBlueprint } from '../../shared/types';
+import type { HealthResponse, LevelBlueprint } from '../../../shared/types';
 import { SAMPLE_SCENES, type SampleScene } from '../data/sampleScenes';
 import { analyzeSceneApi, normalizeImageToDataUrl } from '../lib/api';
 
@@ -324,7 +324,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   health.claudeConfigured ? 'bg-emerald-400' : 'bg-slate-500'
                 }`}
               />
-              Claude Vision {health.mockMode ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
+              Claude Vision {health.mockApis ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
             </span>
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
@@ -338,7 +338,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   health.claudeConfigured ? 'bg-fuchsia-400' : 'bg-slate-500'
                 }`}
               />
-              Claude Mutator {health.mockMode ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
+              Claude Mutator {health.mockApis ? 'Mock' : health.claudeConfigured ? 'Ready' : 'No Key'}
             </span>
           </div>
         )}

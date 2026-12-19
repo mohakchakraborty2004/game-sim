@@ -8,8 +8,8 @@ import {
   type LevelObject,
   type MutationResponse,
   type VisualFX,
-} from '../../shared/types';
-import { clamp } from '../../shared/guardrails';
+} from '../../../shared/types';
+import { clamp } from '../../../shared/guardrails';
 import { ArcadeSoundEngine } from './sound';
 
 export interface InputState {

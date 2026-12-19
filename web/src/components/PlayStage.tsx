@@ -18,7 +18,7 @@ import {
   type FilterMode,
   type LevelBlueprint,
   type MutationResponse,
-} from '../../shared/types';
+} from '../../../shared/types';
 import type { EngineSnapshot } from '../engine/gameEngine';
 import { useVoiceMutator } from '../hooks/useVoiceMutator';
 import { mutateRulesApi } from '../lib/api';

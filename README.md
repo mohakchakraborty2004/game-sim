@@ -2,6 +2,14 @@
 
 **Turn any webcam photo, uploaded image, or 5-second doodle into a playable 2D platformer overlaid directly onto the real image** — powered by the **Claude API** (`@anthropic-ai/sdk`) with **Claude Vision** (`claude-sonnet-5-5`) for multimodal scene-to-level mapping and **Claude Haiku** (`claude-haiku-5-5`) for fast, hands-free live voice rule mutations while you play.
 
+## Repository Layout
+
+- **`server/`** — Shared Express + TypeScript backend consumed by both `web/` and the mobile/Expo app (`app/`). Binds `0.0.0.0` on port `8787` (default) with CORS enabled for localhost, LAN IPv4/mDNS, and Expo origins. See **[`server/API.md`](server/API.md)** for the full HTTP contract.
+- **`web/`** — Vite + React + TypeScript + Tailwind CSS desktop/browser frontend (`http://localhost:5173`, proxying `/api` to `http://localhost:8787`).
+- **`shared/`** — Shared TypeScript types (`shared/types.ts`) and defensive JSON / playability / physics guardrails (`shared/guardrails.ts`).
+- **`scripts/e2e.mjs`** — Node E2E verification script that posts built-in sample images plus any images in `test-assets/` to `/api/analyze-scene` and runs a sequence of filler + mutation phrases against `/api/mutate-rules`.
+- **`test-assets/`** — Drop real test photos or doodles here (e.g., coke can photo, hand-drawn doodle) to exercise them automatically with `npm run e2e`.
+
 ## Features
 
 - **3 Capture Modes + Built-In Sample Scenes**
@@ -10,6 +18,7 @@
   - **Quick Doodle Pad** with color-coded role pens (Platform, Spring, Hazard, Portal, Star, Eraser) and undo.
   - **3 Built-In Sample Scenes** (*Messy Desk*, *Hand-Drawn Level*, *Neon Arcade Shelf*) so the demo works immediately even without a camera or API key.
 - **Claude Vision → Aligned Level Blueprint (`POST /api/analyze-scene`)**
+  - Accepts `{ image: dataURL }` or `{ image: { mediaType, base64 } }` (plus optional `sceneHint`).
   - Uses Anthropic's official `@anthropic-ai/sdk` with `CLAUDE_VISION_MODEL` (default `claude-sonnet-5-5`) and forced tool use (`emit_level_blueprint`) for structured JSON output (plus defensive markdown fence stripping).
   - Maps real visible objects into normalized `[0.0, 1.0]` bounding boxes directly over the photo (`platform`, `trampoline`, `hazard`, `portal`, `collectible`, `moving_platform`).
   - Enforces playability guardrails: valid spawn, reachable goal, ≥ 5 interactive objects, and non-overlapping hitboxes, plus server-measured `latencyMs` (`Claude Vision · 1.6s · 8 objects mapped`).
@@ -26,7 +35,7 @@
 ## Browser & Secure Context Requirements
 
 - **Recommended Browsers:** Use a Chromium-based browser (**Google Chrome, Microsoft Edge, or Arc**) for full built-in `SpeechRecognition` (`webkitSpeechRecognition`) hands-free voice support.
-- **Secure Context Required:** Always open the dev server on **`http://localhost:5173`** (or deploy behind **`https://`**). Never access via a bare LAN IP over HTTP (e.g. `http://192.168.x.x:5173`), because browsers block microphone (`SpeechRecognition` / `getUserMedia`) and webcam access on insecure origins.
+- **Secure Context Required:** Always open the web app on **`http://localhost:5173`** (or deploy behind **`https://`**). Never access the web app via a bare LAN IP over HTTP (e.g. `http://192.168.x.x:5173`), because browsers block microphone (`SpeechRecognition` / `getUserMedia`) and webcam access on insecure origins. (Native mobile / Expo apps connect directly to the shared API on `http://<LAN-IP>:8787`.)
 - **Graceful Fallback:** On unsupported browsers or insecure origins, Snap & Play displays a concise non-blocking banner while keeping Photo Upload, Quick Doodle Pad, Sample Scenes, and text/chip rule mutations fully usable.
 
 ## Quick Start
@@ -49,18 +58,35 @@ cp .env.example .env
 ANTHROPIC_API_KEY=your_anthropic_api_key
 CLAUDE_VISION_MODEL=claude-sonnet-5-5
 CLAUDE_MUTATION_MODEL=claude-haiku-5-5
-PORT=3001
+PORT=8787
+MOCK_APIS=0
 ```
 
-> **Trying locally without an API key?** You can launch immediately with built-in sample scenes, or run with `MOCK_AI=true npm run dev` to exercise the full `/api/analyze-scene` and `/api/mutate-rules` flow with deterministic mock responses.
+> **Running without an API key?** Set `MOCK_APIS=1` (e.g. `MOCK_APIS=1 npm run dev`) to serve realistic canned responses (including filler filtering for `"whoa nice"`) on both `/api/analyze-scene` and `/api/mutate-rules`.
 
-### 3. Run Development Server (Frontend + Backend)
+### 3. Run Development Server (Shared API + Web Frontend)
 
 ```bash
 npm run dev
 ```
 
-This starts both the Express API (`http://localhost:3001`) and Vite dev server (`http://localhost:5173`) with `/api` proxied automatically. Open **`http://localhost:5173`** in Chrome, Edge, or Arc.
+This starts both:
+- Shared Express API on **`http://0.0.0.0:8787`** (`http://localhost:8787`)
+- Vite Web App on **`http://localhost:5173`** (proxying `/api` → `http://localhost:8787`)
+
+Open **`http://localhost:5173`** in Chrome, Edge, or Arc.
+
+### 4. Run End-to-End API Script
+
+With the server running (either live with `ANTHROPIC_API_KEY` or `MOCK_APIS=1`):
+
+```bash
+npm run e2e
+# or against a custom URL:
+node scripts/e2e.mjs http://localhost:8787
+```
+
+It tests `GET /api/health`, posts built-in samples plus any images in `test-assets/` to `POST /api/analyze-scene`, and runs a sequence of filler + live mutation phrases against `POST /api/mutate-rules`.
 
 ## Voice Commands to Try Mid-Jump
 
@@ -75,8 +101,11 @@ This starts both the Express API (`http://localhost:3001`) and Vite dev server (
 
 ## Scripts
 
-- `npm run dev` — Run Express API + Vite frontend concurrently on `localhost`.
-- `npm run typecheck` — Type-check both frontend (`tsconfig.json`) and server (`tsconfig.server.json`).
-- `npm run build` — Run TypeScript checks and build production Vite bundle (`dist/`).
-- `npm start` — Serve the production bundle and API routes from Express.
-- `npm test` — Run unit, API validation, and end-to-end UI/cleanup tests with Vitest.
+- `npm run dev` — Run shared Express API (`0.0.0.0:8787`) + Vite web app (`localhost:5173`) concurrently.
+- `npm run dev:server` — Run only the shared Express API (`0.0.0.0:8787`).
+- `npm run dev:web` — Run only the Vite web app (`localhost:5173`).
+- `npm run typecheck` — Type-check both `web/` (`tsconfig.json`) and `server/` (`tsconfig.server.json`).
+- `npm run build` — Run TypeScript checks and build production Vite bundle (`web/dist/`).
+- `npm start` — Serve the production web bundle and shared API routes from Express.
+- `npm test` — Run all unit, API, CORS, guardrail, and UI/cleanup tests with Vitest.
+- `npm run e2e` — Run `scripts/e2e.mjs` against `http://localhost:8787`.

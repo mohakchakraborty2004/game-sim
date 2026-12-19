@@ -6,7 +6,7 @@ import {
   type GameRules,
   type LevelBlueprint,
   type MutationResponse,
-} from '../../shared/types';
+} from '../../../shared/types';
 import { SnapPlayEngine, type EngineSnapshot, type InputState } from '../engine/gameEngine';
 import { renderGameFrame } from '../engine/renderer';
 import { ArcadeSoundEngine } from '../engine/sound';

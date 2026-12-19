@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { HealthResponse, LevelBlueprint } from '../shared/types';
+import type { HealthResponse, LevelBlueprint } from '../../shared/types';
 import { CaptureStage } from './components/CaptureStage';
 import { CompatibilityBanner } from './components/CompatibilityBanner';
 import { PlayStage } from './components/PlayStage';

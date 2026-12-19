@@ -4,7 +4,7 @@ import type {
   LevelBlueprint,
   MutateRulesRequest,
   MutationResponse,
-} from '../../shared/types';
+} from '../../../shared/types';
 
 export class ApiClientError extends Error {
   public status: number;
@@ -47,7 +47,7 @@ export async function analyzeSceneApi(
   const res = await fetch('/api/analyze-scene', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ imageDataUrl, ...(sceneHint ? { sceneHint } : {}) }),
+    body: JSON.stringify({ image: imageDataUrl, ...(sceneHint ? { sceneHint } : {}) }),
     signal,
   });
   return parseJsonOrThrow<LevelBlueprint>(res);

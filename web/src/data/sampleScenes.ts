@@ -1,5 +1,5 @@
-import { ROLE_DEFAULT_COLORS, type LevelBlueprint } from '../../shared/types';
-import { enforceLevelGuardrails } from '../../shared/guardrails';
+import { ROLE_DEFAULT_COLORS, type LevelBlueprint } from '../../../shared/types';
+import { enforceLevelGuardrails } from '../../../shared/guardrails';
 
 export interface SampleScene {
   id: string;
