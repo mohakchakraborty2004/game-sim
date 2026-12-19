@@ -11,8 +11,17 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { HealthResponse, LevelBlueprint } from '../../../shared/types';
+import type {
+  CaptureMode,
+  DoodleStroke,
+  HealthResponse,
+  LevelBlueprint,
+  Point2D,
+} from '../../../shared/types';
+import { applyPhotoContoursAndReachability } from '../../../shared/guardrails';
+import { strokesToSurfaces } from '../../../shared/geometry';
 import { SAMPLE_SCENES, type SampleScene } from '../data/sampleScenes';
+import { extractPhotoContours } from '../engine/imageContours';
 import { analyzeSceneApi, normalizeImageToDataUrl } from '../lib/api';
 
 type InputTab = 'webcam' | 'upload' | 'doodle';
@@ -49,10 +58,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   const [uploadedPreview, setUploadedPreview] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Doodle pad state
+  // Doodle pad state (vector polylines + undo history)
   const doodleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
-  const undoStackRef = useRef<ImageData[]>([]);
+  const strokesRef = useRef<DoodleStroke[]>([]);
+  const activeStrokeRef = useRef<DoodleStroke | null>(null);
+  const strokeCounterRef = useRef(0);
+  const undoStackRef = useRef<DoodleStroke[][]>([]);
   const [brushId, setBrushId] = useState<(typeof DOODLE_BRUSHES)[number]['id']>('platform');
   const [hasDoodleStrokes, setHasDoodleStrokes] = useState(false);
 
@@ -114,7 +126,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     };
   }, [activeTab, stopCamera]);
 
-  // Initialize doodle canvas with subtle studio grid when tab activates
+  // Repaint doodle canvas cleanly from vector strokes so PNG and collision geometry match 1:1
   const paintDoodleBackground = useCallback((ctx: CanvasRenderingContext2D, w: number, h: number) => {
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, w, h);
@@ -132,16 +144,47 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     ctx.stroke();
   }, []);
 
+  const redrawDoodleCanvas = useCallback(
+    (canvas: HTMLCanvasElement, strokes: DoodleStroke[]) => {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      paintDoodleBackground(ctx, w, h);
+
+      for (const stroke of strokes) {
+        if (stroke.points.length === 0) continue;
+        const lineW = Math.max(4, stroke.width * h);
+        ctx.save();
+        ctx.strokeStyle = stroke.color;
+        ctx.lineWidth = lineW;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.shadowColor = stroke.color;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        const first = stroke.points[0];
+        ctx.moveTo(first.x * w, first.y * h);
+        if (stroke.points.length === 1) {
+          ctx.lineTo(first.x * w + 0.1, first.y * h + 0.1);
+        } else {
+          for (let i = 1; i < stroke.points.length; i++) {
+            ctx.lineTo(stroke.points[i].x * w, stroke.points[i].y * h);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    },
+    [paintDoodleBackground],
+  );
+
   useEffect(() => {
     if (activeTab !== 'doodle') return;
     const canvas = doodleCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    if (!hasDoodleStrokes) {
-      paintDoodleBackground(ctx, canvas.width, canvas.height);
-    }
-  }, [activeTab, hasDoodleStrokes, paintDoodleBackground]);
+    redrawDoodleCanvas(canvas, strokesRef.current);
+  }, [activeTab, redrawDoodleCanvas]);
 
   // Abort any in-flight Claude Vision request on unmount
   useEffect(() => {
@@ -155,11 +198,16 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     sceneHint?: string,
     sceneName?: string,
     alreadySized = false,
+    extra?: { strokes?: DoodleStroke[]; captureMode?: CaptureMode },
   ) => {
     setErrorMsg(null);
     setCapturedPreview(rawDataUrl);
     setAnalyzing(true);
-    setAnalyzingLabel('Sending image directly to Claude API…');
+    setAnalyzingLabel(
+      extra?.captureMode === 'doodle'
+        ? 'Turning your drawing into a playable world with Claude…'
+        : 'Extracting photo edges & analyzing scene with Claude…',
+    );
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -169,7 +217,33 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
       const payloadDataUrl = alreadySized
         ? rawDataUrl
         : await normalizeImageToDataUrl(rawDataUrl, 1568, 'image/jpeg');
-      const blueprint = await analyzeSceneApi(payloadDataUrl, sceneHint, controller.signal);
+
+      const shouldExtractPhotoContours =
+        extra?.captureMode === 'webcam' || extra?.captureMode === 'upload';
+
+      const [rawBlueprint, photoContours] = await Promise.all([
+        analyzeSceneApi(payloadDataUrl, sceneHint, controller.signal, extra),
+        shouldExtractPhotoContours
+          ? extractPhotoContours(payloadDataUrl)
+          : Promise.resolve([]),
+      ]);
+
+      let blueprint: LevelBlueprint = rawBlueprint;
+      if (shouldExtractPhotoContours) {
+        blueprint = applyPhotoContoursAndReachability(blueprint, photoContours);
+      } else if (extra?.strokes && extra.strokes.length > 0) {
+        // Defensively ensure captured doodle strokes & surfaces stay attached
+        blueprint = {
+          ...blueprint,
+          strokes: blueprint.strokes && blueprint.strokes.length > 0 ? blueprint.strokes : extra.strokes,
+          surfaces:
+            blueprint.surfaces && blueprint.surfaces.length > 0
+              ? blueprint.surfaces
+              : strokesToSurfaces(extra.strokes),
+          geometryMode: 'doodle',
+        };
+      }
+
       stopCamera();
       setCapturedPreview(null);
       onStartPlay(payloadDataUrl, blueprint, sceneName || blueprint.themeName);
@@ -199,7 +273,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
     }
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    void runClaudeAnalysis(dataUrl, 'Webcam snapshot of real-world environment', undefined, true);
+    void runClaudeAnalysis(
+      dataUrl,
+      'Webcam snapshot of real-world environment',
+      undefined,
+      true,
+      { captureMode: 'webcam' },
+    );
   };
 
   const handleFileSelected = (file: File | null | undefined) => {
@@ -215,87 +295,164 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
         const dataUrl = reader.result;
         setUploadedPreview(dataUrl);
         // Send uploaded photo straight to Claude API immediately
-        void runClaudeAnalysis(dataUrl, 'Uploaded photo converted to 2D platformer');
+        void runClaudeAnalysis(
+          dataUrl,
+          'Uploaded photo converted to 2D platformer',
+          undefined,
+          false,
+          { captureMode: 'upload' },
+        );
       }
     };
     reader.readAsDataURL(file);
   };
 
-  const getCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const getNormalizedCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point2D => {
     const canvas = doodleCanvasRef.current!;
     const rect = canvas.getBoundingClientRect();
+    const rx = rect.width > 0 ? (e.clientX - rect.left) / rect.width : e.clientX / canvas.width;
+    const ry = rect.height > 0 ? (e.clientY - rect.top) / rect.height : e.clientY / canvas.height;
     return {
-      x: ((e.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((e.clientY - rect.top) / rect.height) * canvas.height,
+      x: Math.min(0.995, Math.max(0.005, rx)),
+      y: Math.min(0.995, Math.max(0.005, ry)),
     };
+  };
+
+  const eraseAtPoint = (pt: Point2D, eraserRadiusPx: number, canvas: HTMLCanvasElement) => {
+    const radiusNormX = eraserRadiusPx / Math.max(1, canvas.width);
+    const radiusNormY = eraserRadiusPx / Math.max(1, canvas.height);
+    const nextStrokes: DoodleStroke[] = [];
+
+    for (const stroke of strokesRef.current) {
+      let currentRun: Point2D[] = [];
+      let subIdx = 0;
+
+      for (const p of stroke.points) {
+        const dx = (p.x - pt.x) / radiusNormX;
+        const dy = (p.y - pt.y) / radiusNormY;
+        if (dx * dx + dy * dy <= 1) {
+          if (currentRun.length > 0) {
+            nextStrokes.push({
+              ...stroke,
+              id: subIdx === 0 ? stroke.id : `${stroke.id}_part_${subIdx}`,
+              points: currentRun,
+            });
+            subIdx += 1;
+            currentRun = [];
+          }
+        } else {
+          currentRun.push(p);
+        }
+      }
+
+      if (currentRun.length > 0) {
+        nextStrokes.push({
+          ...stroke,
+          id: subIdx === 0 ? stroke.id : `${stroke.id}_part_${subIdx}`,
+          points: currentRun,
+        });
+      }
+    }
+
+    strokesRef.current = nextStrokes;
+    setHasDoodleStrokes(nextStrokes.length > 0);
   };
 
   const handleDoodlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = doodleCanvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
 
-    undoStackRef.current.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
-    if (undoStackRef.current.length > 20) undoStackRef.current.shift();
+    undoStackRef.current.push(structuredClone(strokesRef.current));
+    if (undoStackRef.current.length > 25) undoStackRef.current.shift();
 
-    canvas.setPointerCapture(e.pointerId);
+    canvas.setPointerCapture?.(e.pointerId);
     drawingRef.current = true;
-    setHasDoodleStrokes(true);
 
     const brush = DOODLE_BRUSHES.find((b) => b.id === brushId) ?? DOODLE_BRUSHES[0];
-    const pt = getCanvasPoint(e);
-    ctx.strokeStyle = brush.color;
-    ctx.lineWidth = brush.width;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.beginPath();
-    ctx.moveTo(pt.x, pt.y);
-    ctx.lineTo(pt.x + 0.1, pt.y + 0.1);
-    ctx.stroke();
+    const pt = getNormalizedCanvasPoint(e);
+
+    if (brush.id === 'eraser') {
+      activeStrokeRef.current = null;
+      eraseAtPoint(pt, brush.width * 0.75, canvas);
+      redrawDoodleCanvas(canvas, strokesRef.current);
+      return;
+    }
+
+    const newStroke: DoodleStroke = {
+      id: `stroke_${++strokeCounterRef.current}`,
+      points: [pt],
+      color: brush.color,
+      width: brush.width / canvas.height,
+      role: brush.id,
+    };
+    activeStrokeRef.current = newStroke;
+    strokesRef.current = [...strokesRef.current, newStroke];
+    setHasDoodleStrokes(true);
+    redrawDoodleCanvas(canvas, strokesRef.current);
   };
 
   const handleDoodlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current) return;
     const canvas = doodleCanvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
-    const pt = getCanvasPoint(e);
-    ctx.lineTo(pt.x, pt.y);
-    ctx.stroke();
+    if (!canvas) return;
+    const pt = getNormalizedCanvasPoint(e);
+
+    if (brushId === 'eraser') {
+      const brush = DOODLE_BRUSHES.find((b) => b.id === 'eraser')!;
+      eraseAtPoint(pt, brush.width * 0.75, canvas);
+      redrawDoodleCanvas(canvas, strokesRef.current);
+      return;
+    }
+
+    const active = activeStrokeRef.current;
+    if (!active) return;
+    const last = active.points[active.points.length - 1];
+    if (Math.hypot(pt.x - last.x, pt.y - last.y) < 0.004) return;
+
+    active.points.push(pt);
+    redrawDoodleCanvas(canvas, strokesRef.current);
   };
 
   const handleDoodlePointerUp = () => {
     drawingRef.current = false;
+    activeStrokeRef.current = null;
+    setHasDoodleStrokes(strokesRef.current.length > 0);
   };
 
   const handleDoodleUndo = () => {
     const canvas = doodleCanvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
+    if (!canvas) return;
     const prev = undoStackRef.current.pop();
-    if (prev) ctx.putImageData(prev, 0, 0);
+    if (prev) {
+      strokesRef.current = prev;
+      setHasDoodleStrokes(prev.length > 0);
+      redrawDoodleCanvas(canvas, strokesRef.current);
+    }
   };
 
   const handleDoodleClear = () => {
     const canvas = doodleCanvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
+    if (!canvas) return;
     undoStackRef.current = [];
-    paintDoodleBackground(ctx, canvas.width, canvas.height);
+    strokesRef.current = [];
+    activeStrokeRef.current = null;
+    redrawDoodleCanvas(canvas, []);
     setHasDoodleStrokes(false);
   };
 
   const handlePlayDoodle = () => {
     const canvas = doodleCanvasRef.current;
-    if (!canvas) return;
-    // Capture the doodle canvas directly as a 960x540 PNG screenshot and send straight to Claude
+    if (!canvas || strokesRef.current.length === 0) return;
+    redrawDoodleCanvas(canvas, strokesRef.current);
+    // Capture BOTH the 960x540 PNG screenshot AND raw normalized vector strokes
     const dataUrl = canvas.toDataURL('image/png');
+    const capturedStrokes = structuredClone(strokesRef.current);
     void runClaudeAnalysis(
       dataUrl,
-      'Hand-drawn doodle level: cyan=platforms, green=trampolines, red=hazards, purple=portals, gold=collectibles',
-      'Custom Doodle Level',
+      'Hand-drawn doodle level: identify what was drawn and anchor game elements directly onto the drawn strokes (cyan=solid, green=trampolines, red=hazards, purple=portals, gold=collectibles)',
+      undefined,
       true,
+      { strokes: capturedStrokes, captureMode: 'doodle' },
     );
   };
 
@@ -305,7 +462,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
   };
 
   const handleAnalyzeSampleWithClaude = (scene: SampleScene) => {
-    void runClaudeAnalysis(scene.imageDataUrl, `Sample scene: ${scene.name} (${scene.subtitle})`, scene.name);
+    void runClaudeAnalysis(
+      scene.imageDataUrl,
+      `Sample scene: ${scene.name} (${scene.subtitle})`,
+      scene.name,
+      false,
+      { captureMode: 'upload' },
+    );
   };
 
   return (
@@ -532,7 +695,13 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
                   disabled={!uploadedPreview || analyzing}
                   onClick={() =>
                     uploadedPreview &&
-                    void runClaudeAnalysis(uploadedPreview, 'Uploaded photo converted to 2D platformer')
+                    void runClaudeAnalysis(
+                      uploadedPreview,
+                      'Uploaded photo converted to 2D platformer',
+                      undefined,
+                      false,
+                      { captureMode: 'upload' },
+                    )
                   }
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-fuchsia-500 px-5 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -605,7 +774,7 @@ export function CaptureStage({ health, onStartPlay }: CaptureStageProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs text-slate-400">
-                  Tip: Sketch a few cyan platforms, a green spring, and red spikes in 5 seconds!
+                  Tip: Draw anything (a truck, castle, hills, ramps) — every stroke becomes a solid walkable surface!
                 </p>
                 <button
                   type="button"

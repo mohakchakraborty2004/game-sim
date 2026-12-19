@@ -3,20 +3,35 @@ import {
   ENEMY_TYPES,
   FILTER_MODES,
   GAME_ROLES,
+  GEOMETRY_MODES,
   ROLE_DEFAULT_COLORS,
   WEATHER_TYPES,
+  type CaptureMode,
+  type DoodleStroke,
   type EnemySpawn,
   type EnemyType,
   type FilterMode,
   type GameRole,
   type GameRules,
+  type GeometryMode,
   type LevelBlueprint,
   type LevelObject,
   type MutationResponse,
   type ObjectMutation,
+  type Point2D,
+  type SurfaceSegment,
   type VisualFX,
   type WeatherType,
 } from './types.js';
+import {
+  ensureReachableSurfaces,
+  findNearestWalkableSurfacePoint,
+  findSupportingSurfaceBelow,
+  isWalkableSlope,
+  sanitizeStrokes,
+  sanitizeSurfaces,
+  strokesToSurfaces,
+} from './geometry.js';
 
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -173,19 +188,75 @@ function defaultRoleTagline(label: string, role: GameRole): string {
   return `${label} → ${pretty[role]}`;
 }
 
+export interface GuardrailOptions {
+  strokes?: DoodleStroke[];
+  surfaces?: SurfaceSegment[];
+  captureMode?: CaptureMode;
+}
+
+function collectWalkableSurfaceAnchors(surfaces: SurfaceSegment[]): Point2D[] {
+  const anchors: Point2D[] = [];
+  for (const seg of surfaces) {
+    if (seg.kind === 'hazard') continue;
+    const halfT = seg.thickness * 0.5;
+    if (isWalkableSlope(seg)) {
+      anchors.push({ x: seg.x1, y: clamp(seg.y1 - halfT, 0.06, 0.94) });
+      anchors.push({
+        x: (seg.x1 + seg.x2) * 0.5,
+        y: clamp((seg.y1 + seg.y2) * 0.5 - halfT, 0.06, 0.94),
+      });
+      anchors.push({ x: seg.x2, y: clamp(seg.y2 - halfT, 0.06, 0.94) });
+    } else {
+      const topX = seg.y1 <= seg.y2 ? seg.x1 : seg.x2;
+      const topY = clamp(Math.min(seg.y1, seg.y2) - halfT, 0.06, 0.94);
+      anchors.push({ x: topX, y: topY });
+    }
+  }
+  return anchors;
+}
+
+function snapObjectToSurfaces(obj: LevelObject, surfaces: SurfaceSegment[]): LevelObject {
+  if (surfaces.length === 0) return obj;
+  // Moving platforms are allowed to glide in open space near the drawing
+  if (obj.gameRole === 'moving_platform' || obj.moving) return obj;
+
+  const cx = obj.x + obj.w * 0.5;
+  const cy = obj.y + obj.h * 0.5;
+  const nearest = findNearestWalkableSurfacePoint({ x: cx, y: cy }, surfaces);
+  if (!nearest) return obj;
+
+  // Already anchored on or closely above a real drawn shape
+  if (nearest.dist <= 0.14) return obj;
+
+  const targetY =
+    obj.gameRole === 'collectible'
+      ? nearest.point.y - obj.h - 0.025
+      : nearest.point.y - obj.h * 0.65;
+
+  return {
+    ...obj,
+    x: clamp(nearest.point.x - obj.w * 0.5, 0.02, 0.98 - obj.w),
+    y: clamp(targetY, 0.06, 0.92 - obj.h),
+  };
+}
+
 /**
  * Enforces all playability guardrails on any Claude Vision or custom level blueprint:
  * - Normalized coordinates in [0.0, 1.0]
  * - Non-overlapping hitboxes
- * - At least 5 interactive objects (including solid platforms)
- * - Valid spawn position over safe ground (never inside a hazard)
- * - Reachable goal distinct from spawn
+ * - When doodle strokes or photo contour surfaces are present: preserves the real drawn/extracted
+ *   geometry, snaps drifting objects to real shapes (no generic floating ledges), validates
+ *   spawn/goal against real surfaces, and verifies jump-arc reachability (adding minimal helper
+ *   stepping ledges only as a fallback when unreachable).
+ * - When no strokes/surfaces are present (legacy box-only / sample mode): guarantees at least 5
+ *   interactive objects, safe spawn, and reachable goal.
  */
 export function enforceLevelGuardrails(
   raw: unknown,
   latencyMs: number,
   source: LevelBlueprint['source'] = 'claude',
   model?: string,
+  options: GuardrailOptions = {},
 ): LevelBlueprint {
   const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const rawPalette = (input.palette && typeof input.palette === 'object'
@@ -197,11 +268,44 @@ export function enforceLevelGuardrails(
       ? input.themeName.trim().slice(0, 60)
       : 'Neon Arcade Stage';
 
+  const subject =
+    typeof input.subject === 'string' && input.subject.trim().length > 0
+      ? input.subject.trim().slice(0, 64)
+      : undefined;
+
   const palette = {
     accent: isValidHexOrCssColor(rawPalette.accent, '#22d3ee'),
     glow: isValidHexOrCssColor(rawPalette.glow, '#a855f7'),
     backgroundTint: isValidHexOrCssColor(rawPalette.backgroundTint, 'rgba(10, 14, 30, 0.45)'),
   };
+
+  // Sanitize strokes and derive/merge surface geometry
+  const strokes = sanitizeStrokes(options.strokes ?? input.strokes);
+  const explicitSurfaces = sanitizeSurfaces(options.surfaces ?? input.surfaces);
+  const derivedStrokeSurfaces = strokes.length > 0 ? strokesToSurfaces(strokes) : [];
+
+  // Deduplicate if input already contained stroke surfaces
+  const nonStrokeSurfaces =
+    derivedStrokeSurfaces.length > 0
+      ? explicitSurfaces.filter((s) => s.source !== 'stroke')
+      : explicitSurfaces;
+  let surfaces: SurfaceSegment[] = [...derivedStrokeSurfaces, ...nonStrokeSurfaces];
+
+  const rawGeometryMode =
+    typeof input.geometryMode === 'string' && (GEOMETRY_MODES as readonly string[]).includes(input.geometryMode)
+      ? (input.geometryMode as GeometryMode)
+      : undefined;
+
+  const geometryMode: GeometryMode | undefined =
+    strokes.length > 0 || options.captureMode === 'doodle'
+      ? 'doodle'
+      : surfaces.some((s) => s.source === 'contour') ||
+          options.captureMode === 'webcam' ||
+          options.captureMode === 'upload'
+        ? 'photo'
+        : rawGeometryMode;
+
+  const hasGeometry = surfaces.length > 0;
 
   const rawObjects = Array.isArray(input.objects) ? input.objects : [];
   const usedIds = new Set<string>();
@@ -228,6 +332,11 @@ export function enforceLevelGuardrails(
           ? item.gameTagline.trim().slice(0, 56)
           : defaultRoleTagline(realLabel, gameRole);
 
+      const anchoredPart =
+        typeof item.anchoredPart === 'string' && item.anchoredPart.trim()
+          ? item.anchoredPart.trim().slice(0, 48)
+          : undefined;
+
       const isSmallRole = gameRole === 'collectible' || gameRole === 'portal';
       const minW = isSmallRole ? 0.045 : 0.07;
       const maxW = isSmallRole ? 0.11 : 0.42;
@@ -244,6 +353,8 @@ export function enforceLevelGuardrails(
         realLabel,
         gameRole,
         gameTagline,
+        ...(anchoredPart ? { anchoredPart } : {}),
+        ...(item.isHelper === true ? { isHelper: true } : {}),
         x,
         y,
         w,
@@ -261,92 +372,130 @@ export function enforceLevelGuardrails(
       };
     });
 
-  // Ensure at least 5 interactive objects with playable variety
-  const fallbackTemplates: Array<Omit<LevelObject, 'id'>> = [
-    {
-      realLabel: 'Launch Ledge',
-      gameRole: 'platform',
-      gameTagline: 'Launch Ledge → Solid Platform',
-      x: 0.05,
-      y: 0.78,
-      w: 0.22,
-      h: 0.06,
-      color: ROLE_DEFAULT_COLORS.platform,
-    },
-    {
-      realLabel: 'Bounce Pad',
-      gameRole: 'trampoline',
-      gameTagline: 'Bounce Pad → Spring Trampoline',
-      x: 0.33,
-      y: 0.72,
-      w: 0.12,
-      h: 0.06,
-      color: ROLE_DEFAULT_COLORS.trampoline,
-      bouncyMultiplier: 1.65,
-    },
-    {
-      realLabel: 'Mid Bridge',
-      gameRole: 'moving_platform',
-      gameTagline: 'Mid Bridge → Gliding Platform',
-      x: 0.48,
-      y: 0.52,
-      w: 0.18,
-      h: 0.05,
-      color: ROLE_DEFAULT_COLORS.moving_platform,
-      moving: true,
-    },
-    {
-      realLabel: 'Energy Spark',
-      gameRole: 'collectible',
-      gameTagline: 'Energy Spark → Bonus Orb',
-      x: 0.54,
-      y: 0.38,
-      w: 0.055,
-      h: 0.07,
-      color: ROLE_DEFAULT_COLORS.collectible,
-    },
-    {
-      realLabel: 'Summit Shelf',
-      gameRole: 'platform',
-      gameTagline: 'Summit Shelf → Solid Platform',
-      x: 0.72,
-      y: 0.34,
-      w: 0.22,
-      h: 0.06,
-      color: ROLE_DEFAULT_COLORS.platform,
-    },
-  ];
+  if (hasGeometry) {
+    // In doodle mode, keep interactive objects snapped to real drawn strokes instead of floating in empty air
+    if (geometryMode === 'doodle') {
+      objects = objects.map((obj) => snapObjectToSurfaces(obj, surfaces));
+    }
 
-  // Ensure at least 2 solid climbable platforms exist
-  const solidCount = objects.filter(
-    (o) => o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline',
-  ).length;
-
-  let templateIdx = 0;
-  if (solidCount < 2) {
-    for (const tpl of fallbackTemplates.filter((t) => t.gameRole === 'platform' || t.gameRole === 'trampoline')) {
-      if (
-        objects.filter(
-          (o) => o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline',
-        ).length >= 2
-      ) {
-        break;
+    // If a doodle has very few collectibles, place up to 2 collectibles neatly along the real strokes
+    const collectibleCount = objects.filter((o) => o.gameRole === 'collectible').length;
+    const walkableAnchors = collectWalkableSurfaceAnchors(surfaces).sort((a, b) => a.x - b.x);
+    if (geometryMode === 'doodle' && collectibleCount < 2 && walkableAnchors.length >= 2) {
+      const needed = 2 - collectibleCount;
+      const fractions = needed === 2 ? [0.35, 0.68] : [0.52];
+      for (let i = 0; i < fractions.length; i++) {
+        const anchor = walkableAnchors[Math.min(walkableAnchors.length - 1, Math.floor(walkableAnchors.length * fractions[i]))];
+        const orb: LevelObject = {
+          id: `stroke_orb_${i + 1}`,
+          realLabel: subject ? `${subject} Spark` : 'Ink Spark',
+          gameRole: 'collectible',
+          gameTagline: `${subject ? subject : 'Drawn Path'} → Bonus Orb`,
+          anchoredPart: 'drawn contour',
+          x: clamp(anchor.x - 0.028, 0.03, 0.92),
+          y: clamp(anchor.y - 0.095, 0.07, 0.84),
+          w: 0.055,
+          h: 0.07,
+          color: ROLE_DEFAULT_COLORS.collectible,
+        };
+        if (!objects.some((o) => boxesOverlap(orb, o, 0.01))) {
+          objects.push(orb);
+        }
       }
-      const id = `guardrail_solid_${objects.length + 1}`;
+    }
+  } else {
+    // Legacy box-only fallback: ensure at least 5 interactive objects with playable variety
+    const fallbackTemplates: Array<Omit<LevelObject, 'id'>> = [
+      {
+        realLabel: 'Launch Ledge',
+        gameRole: 'platform',
+        gameTagline: 'Launch Ledge → Solid Platform',
+        x: 0.05,
+        y: 0.78,
+        w: 0.22,
+        h: 0.06,
+        color: ROLE_DEFAULT_COLORS.platform,
+      },
+      {
+        realLabel: 'Bounce Pad',
+        gameRole: 'trampoline',
+        gameTagline: 'Bounce Pad → Spring Trampoline',
+        x: 0.33,
+        y: 0.72,
+        w: 0.12,
+        h: 0.06,
+        color: ROLE_DEFAULT_COLORS.trampoline,
+        bouncyMultiplier: 1.65,
+      },
+      {
+        realLabel: 'Mid Bridge',
+        gameRole: 'moving_platform',
+        gameTagline: 'Mid Bridge → Gliding Platform',
+        x: 0.48,
+        y: 0.52,
+        w: 0.18,
+        h: 0.05,
+        color: ROLE_DEFAULT_COLORS.moving_platform,
+        moving: true,
+      },
+      {
+        realLabel: 'Energy Spark',
+        gameRole: 'collectible',
+        gameTagline: 'Energy Spark → Bonus Orb',
+        x: 0.54,
+        y: 0.38,
+        w: 0.055,
+        h: 0.07,
+        color: ROLE_DEFAULT_COLORS.collectible,
+      },
+      {
+        realLabel: 'Summit Shelf',
+        gameRole: 'platform',
+        gameTagline: 'Summit Shelf → Solid Platform',
+        x: 0.72,
+        y: 0.34,
+        w: 0.22,
+        h: 0.06,
+        color: ROLE_DEFAULT_COLORS.platform,
+      },
+    ];
+
+    const solidCount = objects.filter(
+      (o) => o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline',
+    ).length;
+
+    let templateIdx = 0;
+    if (solidCount < 2) {
+      for (const tpl of fallbackTemplates.filter((t) => t.gameRole === 'platform' || t.gameRole === 'trampoline')) {
+        if (
+          objects.filter(
+            (o) => o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline',
+          ).length >= 2
+        ) {
+          break;
+        }
+        const id = `guardrail_solid_${objects.length + 1}`;
+        objects.push({ ...tpl, id });
+      }
+    }
+
+    while (objects.length < 5 && templateIdx < fallbackTemplates.length) {
+      const tpl = fallbackTemplates[templateIdx++];
+      const id = `guardrail_obj_${objects.length + 1}`;
       objects.push({ ...tpl, id });
     }
-  }
-
-  while (objects.length < 5 && templateIdx < fallbackTemplates.length) {
-    const tpl = fallbackTemplates[templateIdx++];
-    const id = `guardrail_obj_${objects.length + 1}`;
-    objects.push({ ...tpl, id });
   }
 
   // Resolve overlapping hitboxes so no two objects overlap
   objects = resolveOverlaps(objects);
 
-  // Pick / validate spawn point (prefer directly above left-most safe platform)
+  const walkableAnchors = hasGeometry ? collectWalkableSurfaceAnchors(surfaces) : [];
+  const leftmostAnchor =
+    walkableAnchors.length > 0
+      ? [...walkableAnchors].sort((a, b) => a.x - b.x || b.y - a.y)[0]
+      : null;
+
+  // Pick / validate spawn point (prefer left of the drawn structure / left-most safe platform)
   const rawSpawn = (input.spawn && typeof input.spawn === 'object' ? input.spawn : {}) as Record<string, unknown>;
   const safePlatforms = objects
     .filter((o) => o.gameRole === 'platform' || o.gameRole === 'moving_platform')
@@ -354,20 +503,37 @@ export function enforceLevelGuardrails(
 
   const spawnAnchor = safePlatforms[0];
   let spawnX = Number.isFinite(Number(rawSpawn.x))
-    ? clamp(Number(rawSpawn.x), 0.06, 0.92)
-    : spawnAnchor
-      ? clamp(spawnAnchor.x + spawnAnchor.w * 0.5, 0.06, 0.92)
-      : 0.12;
+    ? clamp(Number(rawSpawn.x), 0.05, 0.93)
+    : leftmostAnchor
+      ? clamp(leftmostAnchor.x + 0.02, 0.05, 0.92)
+      : spawnAnchor
+        ? clamp(spawnAnchor.x + spawnAnchor.w * 0.5, 0.06, 0.92)
+        : 0.12;
   let spawnY = Number.isFinite(Number(rawSpawn.y))
-    ? clamp(Number(rawSpawn.y), 0.12, 0.84)
-    : spawnAnchor
-      ? clamp(spawnAnchor.y - 0.09, 0.1, 0.84)
-      : 0.68;
+    ? clamp(Number(rawSpawn.y), 0.1, 0.86)
+    : leftmostAnchor
+      ? clamp(leftmostAnchor.y - 0.08, 0.08, 0.84)
+      : spawnAnchor
+        ? clamp(spawnAnchor.y - 0.09, 0.1, 0.84)
+        : 0.68;
+
+  // In geometry mode, ensure spawn is supported by or near a real surface (never stranded in empty void)
+  if (hasGeometry && leftmostAnchor) {
+    const support = findSupportingSurfaceBelow(spawnX, spawnY, surfaces, objects, 0.35);
+    const nearest = findNearestWalkableSurfacePoint({ x: spawnX, y: spawnY }, surfaces);
+    if (!support && (!nearest || nearest.dist > 0.18)) {
+      spawnX = clamp(leftmostAnchor.x + 0.02, 0.05, 0.92);
+      spawnY = clamp(leftmostAnchor.y - 0.08, 0.08, 0.84);
+    }
+  }
 
   // Ensure spawn does not collide with any hazard or solid box
   const spawnBox = () => ({ x: spawnX - 0.025, y: spawnY - 0.035, w: 0.05, h: 0.07 });
   if (objects.some((o) => boxesOverlap(spawnBox(), o, 0.004))) {
-    if (spawnAnchor) {
+    if (leftmostAnchor && hasGeometry) {
+      spawnX = clamp(leftmostAnchor.x + 0.02, 0.05, 0.92);
+      spawnY = clamp(leftmostAnchor.y - 0.085, 0.08, 0.84);
+    } else if (spawnAnchor) {
       spawnX = clamp(spawnAnchor.x + spawnAnchor.w * 0.5, 0.06, 0.92);
       spawnY = clamp(spawnAnchor.y - 0.085, 0.08, 0.84);
     } else {
@@ -376,24 +542,54 @@ export function enforceLevelGuardrails(
     }
   }
 
+  // Pick highest drawn anchor distinct from spawn (e.g. truck cab roof, peak)
+  const highestAnchor =
+    walkableAnchors.length > 0
+      ? ([...walkableAnchors]
+          .filter((pt) => Math.hypot(pt.x - spawnX, pt.y - spawnY) >= 0.25)
+          .sort((a, b) => a.y - b.y || b.x - a.x)[0] ??
+        [...walkableAnchors].sort(
+          (a, b) =>
+            Math.hypot(b.x - spawnX, b.y - spawnY) - Math.hypot(a.x - spawnX, a.y - spawnY),
+        )[0])
+      : null;
+
   // Pick / validate reachable goal distinct from spawn
   const rawGoal = (input.goal && typeof input.goal === 'object' ? input.goal : {}) as Record<string, unknown>;
   const goalAnchor = safePlatforms[safePlatforms.length - 1];
   let goalX = Number.isFinite(Number(rawGoal.x))
-    ? clamp(Number(rawGoal.x), 0.08, 0.93)
-    : goalAnchor
-      ? clamp(goalAnchor.x + goalAnchor.w * 0.5, 0.08, 0.93)
-      : 0.86;
+    ? clamp(Number(rawGoal.x), 0.06, 0.94)
+    : highestAnchor
+      ? clamp(highestAnchor.x, 0.08, 0.93)
+      : goalAnchor
+        ? clamp(goalAnchor.x + goalAnchor.w * 0.5, 0.08, 0.93)
+        : 0.86;
   let goalY = Number.isFinite(Number(rawGoal.y))
-    ? clamp(Number(rawGoal.y), 0.1, 0.82)
-    : goalAnchor
-      ? clamp(goalAnchor.y - 0.09, 0.1, 0.82)
-      : 0.24;
+    ? clamp(Number(rawGoal.y), 0.08, 0.84)
+    : highestAnchor
+      ? clamp(highestAnchor.y - 0.08, 0.09, 0.8)
+      : goalAnchor
+        ? clamp(goalAnchor.y - 0.09, 0.1, 0.82)
+        : 0.24;
+
+  // In doodle mode, keep goal anchored near the drawn structure (e.g. cab roof / summit)
+  if (geometryMode === 'doodle' && highestAnchor) {
+    const nearestToGoal = findNearestWalkableSurfacePoint({ x: goalX, y: goalY }, surfaces);
+    if (!nearestToGoal || nearestToGoal.dist > 0.2) {
+      goalX = clamp(highestAnchor.x, 0.08, 0.93);
+      goalY = clamp(highestAnchor.y - 0.08, 0.09, 0.8);
+    }
+  }
 
   const distToSpawn = Math.hypot(goalX - spawnX, goalY - spawnY);
   if (distToSpawn < 0.25) {
-    goalX = spawnX < 0.5 ? 0.84 : 0.16;
-    goalY = clamp(spawnY - 0.26, 0.14, 0.72);
+    if (highestAnchor && Math.hypot(highestAnchor.x - spawnX, highestAnchor.y - 0.08 - spawnY) >= 0.25) {
+      goalX = clamp(highestAnchor.x, 0.08, 0.93);
+      goalY = clamp(highestAnchor.y - 0.08, 0.09, 0.8);
+    } else {
+      goalX = spawnX < 0.5 ? 0.84 : 0.16;
+      goalY = clamp(spawnY - 0.26, 0.14, 0.72);
+    }
   }
 
   // Avoid putting goal directly inside a hazard
@@ -403,28 +599,43 @@ export function enforceLevelGuardrails(
     goalY = clamp(hazardAtGoal.y - 0.11, 0.1, 0.78);
   }
 
-  // Guarantee goal reachability: ensure there is a supporting/stepping platform below high goals
-  const hasPlatformNearGoal = objects.some(
-    (o) =>
-      (o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline') &&
-      Math.abs(o.x + o.w * 0.5 - goalX) < 0.24 &&
-      o.y >= goalY &&
-      o.y - goalY < 0.26,
-  );
-  if (!hasPlatformNearGoal && goalY < 0.65) {
-    const helper: LevelObject = {
-      id: `guardrail_goal_ledge`,
-      realLabel: 'Goal Ledge',
-      gameRole: 'platform',
-      gameTagline: 'Goal Ledge → Victory Platform',
-      x: clamp(goalX - 0.09, 0.04, 0.78),
-      y: clamp(goalY + 0.09, 0.2, 0.86),
-      w: 0.18,
-      h: 0.045,
-      color: ROLE_DEFAULT_COLORS.platform,
-    };
-    if (!objects.some((o) => boxesOverlap(helper, o, 0.004))) {
-      objects.push(helper);
+  // Reachability verification:
+  // - When real geometry exists (doodle strokes or photo contours): run jump-arc reachability check
+  //   and ONLY insert minimal stepping-stone helper surfaces if spawn -> goal is not traversable!
+  // - When box-only legacy mode: keep supporting goal ledge check when high goal lacks nearby platform.
+  if (hasGeometry) {
+    const reach = ensureReachableSurfaces(
+      { x: spawnX, y: spawnY },
+      { x: goalX, y: goalY },
+      surfaces,
+      objects,
+      { accentColor: palette.accent },
+    );
+    surfaces = reach.surfaces;
+  } else {
+    const hasPlatformNearGoal = objects.some(
+      (o) =>
+        (o.gameRole === 'platform' || o.gameRole === 'moving_platform' || o.gameRole === 'trampoline') &&
+        Math.abs(o.x + o.w * 0.5 - goalX) < 0.24 &&
+        o.y >= goalY &&
+        o.y - goalY < 0.26,
+    );
+    if (!hasPlatformNearGoal && goalY < 0.65) {
+      const helper: LevelObject = {
+        id: `guardrail_goal_ledge`,
+        realLabel: 'Goal Ledge',
+        gameRole: 'platform',
+        gameTagline: 'Goal Ledge → Victory Platform',
+        isHelper: true,
+        x: clamp(goalX - 0.09, 0.04, 0.78),
+        y: clamp(goalY + 0.09, 0.2, 0.86),
+        w: 0.18,
+        h: 0.045,
+        color: ROLE_DEFAULT_COLORS.platform,
+      };
+      if (!objects.some((o) => boxesOverlap(helper, o, 0.004))) {
+        objects.push(helper);
+      }
     }
   }
 
@@ -435,6 +646,7 @@ export function enforceLevelGuardrails(
 
   return {
     themeName,
+    ...(subject ? { subject } : {}),
     palette,
     spawn: { x: round3(spawnX), y: round3(spawnY) },
     goal: { x: round3(goalX), y: round3(goalY), label: goalLabel },
@@ -445,9 +657,47 @@ export function enforceLevelGuardrails(
       w: round3(o.w),
       h: round3(o.h),
     })),
+    ...(strokes.length > 0 ? { strokes } : {}),
+    ...(surfaces.length > 0 ? { surfaces } : {}),
+    ...(geometryMode ? { geometryMode } : {}),
     latencyMs: Math.max(0, Math.round(latencyMs)),
     ...(model ? { model } : {}),
     source,
+  };
+}
+
+/**
+ * Combines client-extracted photo contour surfaces with a Claude Vision LevelBlueprint,
+ * removes unnecessary fallback helper boxes, and guarantees a reachable path from spawn to goal
+ * (inserting minimal helper surfaces only if the combined geometry is not traversable).
+ */
+export function applyPhotoContoursAndReachability(
+  blueprint: LevelBlueprint,
+  contourSurfaces: SurfaceSegment[],
+): LevelBlueprint {
+  const cleanContours = sanitizeSurfaces(contourSurfaces);
+  const existingNonHelper = (blueprint.surfaces ?? []).filter((s) => s.source !== 'helper');
+  const mergedSurfaces = [...existingNonHelper, ...cleanContours];
+
+  // Drop generic fallback helper ledges if we have real photo contours or objects
+  const filteredObjects =
+    cleanContours.length > 0
+      ? blueprint.objects.filter((o) => !o.isHelper && o.id !== 'guardrail_goal_ledge')
+      : blueprint.objects;
+
+  const reach = ensureReachableSurfaces(
+    blueprint.spawn,
+    blueprint.goal,
+    mergedSurfaces,
+    filteredObjects,
+    { accentColor: blueprint.palette.accent },
+  );
+
+  return {
+    ...blueprint,
+    objects: filteredObjects,
+    surfaces: reach.surfaces,
+    geometryMode: 'photo',
   };
 }
 
