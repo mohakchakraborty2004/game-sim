@@ -1,14 +1,25 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+  buildBuilderKnowledgeBlock,
+  buildDirectorKnowledgeBlock,
   buildPlayerDirectivesBlock,
+  CAMERA_BLUEPRINTS,
   composeBuilderPrompt,
   composeDirectorPrompt,
   composeRepairPrompt,
   EMIT_GAME_CONCEPT_TOOL,
+  GENRE_PLAYBOOKS,
+  SHOWCASE_REFERENCES,
   STAGE1_DIRECTOR_MASTER_PROMPT,
   STAGE2_BUILDER_MASTER_PROMPT,
+  VISUAL_STYLE_CRAFT,
 } from './gamePrompts';
+import {
+  CONCRETE_CAMERA_VIEWS,
+  CONCRETE_GENRES,
+  CONCRETE_GRAPHICS_STYLES,
+} from '../../shared/types';
 import { buildMockGameConcept } from '../mockAi';
 
 describe('Prompt and filter-to-directive composition', () => {
@@ -70,7 +81,77 @@ describe('Prompt and filter-to-directive composition', () => {
 
     const repair = composeRepairPrompt('<html><body>broken</body></html>', 'ReferenceError: foo', concept, filters);
     expect(repair.system).toContain('Fix this bug and return the full corrected HTML');
+    expect(repair.system).toContain('GENRE CONTEXT (One-Tap Flyer)');
     expect(repair.userText).toContain('ReferenceError: foo');
     expect(repair.userText).toContain('BROKEN HTML:');
+  });
+
+  it('maintains complete knowledge base entries for all 8 genres, 4 camera views, 6 graphics styles, and researched showcases', () => {
+    expect(SHOWCASE_REFERENCES.length).toBeGreaterThanOrEqual(5);
+
+    for (const genre of CONCRETE_GENRES) {
+      const pb = GENRE_PLAYBOOKS[genre];
+      expect(pb).toBeDefined();
+      expect(pb.referenceGames.length).toBeGreaterThanOrEqual(3);
+      expect(pb.subArchetypes.length).toBeGreaterThanOrEqual(3);
+      expect(pb.corePhysics.length).toBeGreaterThanOrEqual(2);
+      expect(pb.proceduralSpawning.length).toBeGreaterThanOrEqual(2);
+      expect(pb.riskRewardAndJuice.length).toBeGreaterThanOrEqual(2);
+      expect(pb.commonPitfallsToAvoid.length).toBeGreaterThanOrEqual(2);
+    }
+
+    for (const cam of CONCRETE_CAMERA_VIEWS) {
+      expect(CAMERA_BLUEPRINTS[cam].renderingRecipe.length).toBeGreaterThanOrEqual(3);
+    }
+
+    for (const style of CONCRETE_GRAPHICS_STYLES) {
+      expect(VISUAL_STYLE_CRAFT[style].canvasRecipe.length).toBeGreaterThanOrEqual(2);
+      expect(VISUAL_STYLE_CRAFT[style].snapImageUsage.length).toBeGreaterThan(20);
+    }
+  });
+
+  it('injects curated archetype catalog into Stage 1 and targeted genre/camera/style/audio playbooks into Stage 2', () => {
+    const autoDirectorKb = buildDirectorKnowledgeBlock({});
+    expect(autoDirectorKb).toContain('js13kGames');
+    expect(autoDirectorKb).toContain('PICO-8');
+    expect(autoDirectorKb).toContain('OutRun');
+    expect(autoDirectorKb).toContain('Doodle Jump');
+    expect(autoDirectorKb).not.toContain('SELECTED GENRE DEEP REFERENCE');
+
+    const racerDirector = composeDirectorPrompt({ genre: 'lane_racer' });
+    expect(racerDirector.system).toContain('SELECTED GENRE DEEP REFERENCE (Lane Racer)');
+    expect(racerDirector.system).toContain('OutRun');
+
+    // Stage 2 for Lane Racer + Pseudo-3D + Neon Vector gets OutRun projection math, NOT Doodle Jump bounce rules
+    const racerConcept = buildMockGameConcept({
+      genre: 'lane_racer',
+      cameraView: 'pseudo_3d_lanes',
+      graphicsStyle: 'neon_vector',
+    });
+    const racerKb = buildBuilderKnowledgeBlock(racerConcept);
+    expect(racerKb).toContain('GAME BUILDER ENGINEERING PLAYBOOK — LANE RACER');
+    expect(racerKb).toContain('scale = cameraDepth / z');
+    expect(racerKb).toContain('VISUAL STYLE CRAFT (Neon Vector)');
+    expect(racerKb).toContain('DynamicsCompressorNode');
+    expect(racerKb).not.toContain('Doodle Jump');
+
+    const racerBuilder = composeBuilderPrompt(racerConcept, { genre: 'lane_racer' });
+    expect(racerBuilder.system).toContain(racerKb);
+    // Explicit PLAYER DIRECTIVES block remains after the knowledge base so user overrides always win
+    expect(
+      racerBuilder.system.indexOf('PLAYER DIRECTIVES (override your own choices):'),
+    ).toBeGreaterThan(racerBuilder.system.indexOf('GAME BUILDER ENGINEERING PLAYBOOK'));
+
+    // Stage 2 for Vertical Jumper + Vertical Scroller + Pixel Art gets Doodle Jump physics, NOT OutRun road curves
+    const jumperConcept = buildMockGameConcept({
+      genre: 'vertical_jumper',
+      cameraView: 'vertical_scroller',
+      graphicsStyle: 'pixel_art_8bit',
+    });
+    const jumperKb = buildBuilderKnowledgeBlock(jumperConcept);
+    expect(jumperKb).toContain('GAME BUILDER ENGINEERING PLAYBOOK — VERTICAL JUMPER');
+    expect(jumperKb).toContain('Doodle Jump');
+    expect(jumperKb).toContain('imageSmoothingEnabled = false');
+    expect(jumperKb).not.toContain('OutRun');
   });
 });

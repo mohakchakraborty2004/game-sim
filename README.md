@@ -18,8 +18,9 @@ Pipeline (**full spec in [`docs/master-prompt.md`](docs/master-prompt.md)**):
 ## Repository Layout
 
 - **`docs/master-prompt.md`** — Full Stage 1 Director, Stage 2 Builder, host protocol, repair pass, and 6-filter specification.
+- **`docs/game-knowledge-base.md`** — Curated 2D & arcade game knowledge base researched from js13kGames, PICO-8/itch.io, Poki/CrazyGames, Coolmath/Newgrounds, and classic pseudo-3D/arcade blueprints.
 - **`server/`** — Shared Express + TypeScript backend consumed by both `web/` and the mobile/Expo app (`app/`).
-  - **`server/prompts/gamePrompts.ts`** — Stage 1, Stage 2, and Repair prompts + filter-to-directive composition + `emit_game_concept` tool schema.
+  - **`server/prompts/gamePrompts.ts`** & **`server/prompts/gameKnowledgeBase.ts`** — Stage 1, Stage 2, and Repair prompts, filter-to-directive composition, `emit_game_concept` tool schema, and targeted genre/camera/style/WebAudio playbooks.
   - **`server/templates/`** — 4 built-in fallback HTML5 Canvas arcade templates (`laneRunner.ts`, `oneTapFlyer.ts`, `dodger.ts`, `verticalJumper.ts`) parameterized by any `GameConcept`.
   - **`server/API.md`** — Complete HTTP and SSE streaming API contract.
 - **`web/`** — Vite + React + TypeScript + Tailwind CSS desktop/browser frontend (`http://localhost:5173`, proxying `/api` to `http://localhost:8787`).

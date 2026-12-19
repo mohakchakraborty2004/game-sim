@@ -16,6 +16,23 @@ import {
   type GameFilters,
 } from '../../shared/types.js';
 import { sanitizeGameFilters } from '../../shared/guardrails.js';
+import {
+  buildBuilderKnowledgeBlock,
+  buildDirectorKnowledgeBlock,
+  CAMERA_BLUEPRINTS,
+  GENRE_PLAYBOOKS,
+  SHOWCASE_REFERENCES,
+  VISUAL_STYLE_CRAFT,
+} from './gameKnowledgeBase.js';
+
+export {
+  buildBuilderKnowledgeBlock,
+  buildDirectorKnowledgeBlock,
+  CAMERA_BLUEPRINTS,
+  GENRE_PLAYBOOKS,
+  SHOWCASE_REFERENCES,
+  VISUAL_STYLE_CRAFT,
+};
 
 export const STAGE1_DIRECTOR_MASTER_PROMPT = `You are the GAME DIRECTOR for "Snap & Play", an app that turns any photo or doodle into an instantly
 playable, never-ending arcade game, the kind of quick, addictive loop found in Subway Surfers,
@@ -333,7 +350,8 @@ export function composeDirectorPrompt(
   sceneHint?: string,
 ): { system: string; userText: string } {
   const directives = buildPlayerDirectivesBlock(filtersInput);
-  const system = `${STAGE1_DIRECTOR_MASTER_PROMPT}\n\n${directives}`;
+  const knowledge = buildDirectorKnowledgeBlock(filtersInput);
+  const system = `${STAGE1_DIRECTOR_MASTER_PROMPT}\n\n${knowledge}\n\n${directives}`;
   const hintLine = sceneHint?.trim() ? `Optional player note: "${sceneHint.trim().slice(0, 180)}".` : '';
   const userText = [
     'Study this photo or doodle and design an instantly playable, never-ending arcade game from it.',
@@ -351,7 +369,8 @@ export function composeBuilderPrompt(
   filtersInput?: Partial<GameFilters>,
 ): { system: string; userText: string } {
   const directives = buildPlayerDirectivesBlock(filtersInput);
-  const system = `${STAGE2_BUILDER_MASTER_PROMPT}\n\n${directives}`;
+  const knowledge = buildBuilderKnowledgeBlock(concept);
+  const system = `${STAGE2_BUILDER_MASTER_PROMPT}\n\n${knowledge}\n\n${directives}`;
   const userText = [
     'GAME_CONCEPT:',
     JSON.stringify(concept, null, 2),
@@ -368,7 +387,9 @@ export function composeRepairPrompt(
   filtersInput?: Partial<GameFilters>,
 ): { system: string; userText: string } {
   const directives = buildPlayerDirectivesBlock(filtersInput);
-  const system = `${REPAIR_GAME_SYSTEM_PROMPT}\n\n${directives}`;
+  const genrePlaybook = GENRE_PLAYBOOKS[concept.genre];
+  const repairRef = `GENRE CONTEXT (${genrePlaybook.name}): Preserve core mechanics (${genrePlaybook.corePhysics[0]}) and avoid pitfalls (${genrePlaybook.commonPitfallsToAvoid.join(' ')}).`;
+  const system = `${REPAIR_GAME_SYSTEM_PROMPT}\n\n${repairRef}\n\n${directives}`;
   const safeError = error.trim().slice(0, 1200);
   const safeHtml = html.slice(0, 90_000);
   const userText = [
