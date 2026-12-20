@@ -461,6 +461,33 @@ function isThinkingParamUnsupportedError(err: unknown): boolean {
   return /\bthinking\b/i.test(String(e.message || ''));
 }
 
+function isInterruptedStreamError(error: unknown): boolean {
+  const messages: string[] = [];
+  const seen = new Set<object>();
+  let current: unknown = error;
+
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const candidate = current as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      cause?: unknown;
+    };
+    messages.push(
+      [candidate.name, candidate.message, candidate.code]
+        .filter((value) => value !== undefined && value !== null)
+        .join(' '),
+    );
+    current = candidate.cause;
+  }
+
+  if (typeof current === 'string') messages.push(current);
+  return /\bterminated\b|\bECONNRESET\b|\bEPIPE\b|socket hang ?up|other side closed/i.test(
+    messages.join(' '),
+  );
+}
+
 /**
  * Runs one Claude call (streaming when available so large max_tokens never hit the SDK's
  * 10-minute non-streaming guard) and returns the final message plus any streamed text.
@@ -482,8 +509,22 @@ async function runHtmlCall(
         streamedText += delta;
         onDelta?.(delta);
       });
-      const message = await stream.finalMessage();
-      return { message, streamedText, usedStream: true, effectiveMaxTokens: p.max_tokens };
+      try {
+        const message = await stream.finalMessage();
+        return { message, streamedText, usedStream: true, effectiveMaxTokens: p.max_tokens };
+      } catch (error) {
+        // Anthropic SDK 0.52 can surface a mid-stream Undici disconnect as
+        // `TypeError: terminated`. Discard partial text and make one clean request;
+        // otherwise the route falls back to a template despite a valid prompt.
+        if (
+          typeof client.messages.create !== 'function' ||
+          !isInterruptedStreamError(error)
+        ) {
+          throw error;
+        }
+        const message = await client.messages.create(p, { timeout });
+        return { message, streamedText: '', usedStream: false, effectiveMaxTokens: p.max_tokens };
+      }
     }
     const message = await client.messages.create(p, { timeout });
     return { message, streamedText: '', usedStream: false, effectiveMaxTokens: p.max_tokens };

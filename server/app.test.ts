@@ -1171,6 +1171,40 @@ describe('Express Shared API routes (Claude API)', () => {
       consoleErrorSpy.mockRestore();
     });
 
+    it('generateHtmlDocument retries a stream interrupted by a terminated connection without reusing partial HTML', async () => {
+      const validHtml =
+        '<!DOCTYPE html><html><head><title>Recovered</title></head><body><canvas id="c"></canvas><script>parent.postMessage({type:"snap:ready"},"*")</script></body></html>';
+      const interruptedStreamMock = vi.fn(() => ({
+        on: vi.fn((_event: string, listener: (delta: string) => void) => {
+          listener('<!DOCTYPE html><html><body>partial');
+        }),
+        finalMessage: async () => {
+          const cause = Object.assign(new TypeError('terminated'), { code: 'ECONNRESET' });
+          throw Object.assign(new Error('terminated'), { cause });
+        },
+      }));
+      const createSuccessMock = vi.fn().mockResolvedValueOnce({
+        content: [{ type: 'text', text: validHtml }],
+        stop_reason: 'end_turn',
+        usage: { output_tokens: 420 },
+      });
+
+      const recovered = await generateHtmlDocument(
+        { messages: { stream: interruptedStreamMock, create: createSuccessMock } } as unknown as Anthropic,
+        {
+          model: DEFAULT_CLAUDE_VISION_MODEL,
+          max_tokens: 32000,
+          system: 'sys',
+          messages: [{ role: 'user', content: 'build' }],
+        },
+        30_000,
+      );
+
+      expect(recovered).toBe(validHtml);
+      expect(interruptedStreamMock).toHaveBeenCalledTimes(1);
+      expect(createSuccessMock).toHaveBeenCalledTimes(1);
+    });
+
     it('generateHtmlDocument recovers from empty streaming output, thinking-only max_tokens, lower model max_tokens cap, and truncated HTML', async () => {
       const validHtml =
         '<!DOCTYPE html><html><head><title>G</title></head><body><canvas id="c"></canvas><script>parent.postMessage({type:"snap:ready"},"*")</script></body></html>';
